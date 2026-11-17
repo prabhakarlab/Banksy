@@ -209,6 +209,46 @@ test_that("the operator batches columns and factors out lambda", {
     }
 })
 
+test_that("the BPCells backend reproduces the SVD solve", {
+    skip_if_not_installed("BPCells")
+    # Must agree with the default solver on the same data
+    locs <- Banksy:::getLocs(spe, NULL)
+    counts <- as(SummarizedExperiment::assay(spe, "counts"), "dgCMatrix")
+    knn <- list(Banksy:::computeNeighbors(locs, spatial_mode = "kNN_median",
+                                          k_geom = k_geom, verbose = FALSE))
+    cid <- split(seq_len(ncol(counts)), spe$cluster)
+    gknn <- lapply(cid, function(ci) list(Banksy:::computeNeighbors(
+        locs[ci, , drop = FALSE], spatial_mode = "kNN_median",
+        k_geom = k_geom_group, verbose = FALSE)))
+
+    cfgs <- list(
+        ungrouped = list(knn_list = knn),
+        grouped_split = list(group_knn = gknn, group_idx = unname(cid),
+                             split_scale = TRUE),
+        grouped_nosplit = list(group_knn = gknn, group_idx = unname(cid),
+                               split_scale = FALSE))
+
+    # scale_max must give the same answer as the cpp path
+    for (nm in names(cfgs)) {
+        for (sm in c(Inf, 10)) {
+            args <- c(list(counts, lambda = lambda, npcs = npcs,
+                           scale_max = sm, verbose = FALSE), cfgs[[nm]])
+            ref <- suppressMessages(do.call(
+                Banksy:::.banksy_lazy_pca_core,
+                c(args, list(pca_backend = "cpp"))))
+            got <- suppressMessages(do.call(
+                Banksy:::.banksy_bpcells_pca, args))
+            lbl <- paste0(nm, " scale_max=", sm)
+
+            expect_equal(dim(got$embeddings), dim(ref$embeddings), info = lbl)
+            expect_equal(rownames(got$embeddings), rownames(ref$embeddings),
+                         info = lbl)
+            expect_equal(got$stdev, ref$stdev, tolerance = 1e-3, info = lbl)
+            expect_gt(subspace_overlap(got$embeddings, ref$embeddings), 0.99)
+        }
+    }
+})
+
 test_that("lazy PCA rejects the AGF", {
     expect_error(lazy_pca(spe, use_agf = TRUE, k_geom = k_geom))
     expect_error(lazy_pca(spe, M = 1, k_geom = k_geom))

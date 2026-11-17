@@ -533,6 +533,153 @@ banksy_gpu_status <- function(reset = FALSE) {
     invisible(NULL)
 }
 
+# BANKSY PCA as a BPCells transform chain, solved by BPCells::svds.
+# Per-group scaling builds one chain per group and cbinds them, since
+# add_rows/multiply_rows are row-wise.
+#
+# @param data_own IterableMatrix or dgCMatrix, genes x cells
+# @param threads passed to BPCells::svds
+#
+# @return list(embeddings, loadings, stdev, total_var)
+# clip(Z) == Z - E, with E sparse. Slice this group's columns out of the
+# global excess matrix and wrap it for BPCells; NULL means nothing clipped.
+.bpc_sub_excess <- function(z, excess, cid) {
+    if (is.null(excess)) return(z)
+    Eg <- excess[, cid, drop = FALSE]
+    if (length(Eg@x) == 0L) return(z)
+    z - BPCells::write_matrix_memory(as(Eg, 'dgCMatrix'), compress = FALSE)
+}
+
+.banksy_bpcells_pca <- function(data_own,
+                                knn_list = NULL,
+                                group_knn = NULL,
+                                group_idx = NULL,
+                                lambda,
+                                npcs = 50L,
+                                split_scale = FALSE,
+                                scale_max = 10,
+                                threads = 1L,
+                                verbose = TRUE) {
+    if (!requireNamespace('BPCells', quietly = TRUE))
+        stop('pca_backend = "bpcells" requires the BPCells package')
+
+    # Not min_scalar(): being elementwise it forces the dense XW product and
+    # breaks X(Wv) associativity. Use clip(Z) == Z - E with E sparse, holding
+    # z - scale_max on entries over the cap.
+
+    n_genes <- nrow(data_own)
+    n_cells <- ncol(data_own)
+    gene_names <- rownames(data_own)
+    cell_names <- colnames(data_own)
+    .checkLazyNpcs(npcs, n_genes, n_cells)
+    lam <- getLambdas(lambda, n_harmonics = 1)
+
+    has_groups <- !is.null(group_knn)
+    if (has_groups) .checkGroupIdx(group_idx)
+
+    # add_rows() on a dgCMatrix returns a dense dgeMatrix, so in-memory input
+    # must be wrapped. Uncompressed: the solver re-reads once per Lanczos
+    # pass and decompression is single-threaded.
+    # Disk-backed input is left alone.
+    if (!inherits(data_own, 'IterableMatrix')) {
+        if (verbose) message('Wrapping input as an in-memory IterableMatrix')
+        data_own <- BPCells::write_matrix_memory(data_own, compress = FALSE)
+    }
+
+    gidx <- if (has_groups) group_idx else list(seq_len(n_cells))
+    n_groups <- length(gidx)
+
+    if (verbose) message('Building BANKSY matrix as a BPCells chain (',
+                         n_groups, ' group(s))')
+
+    # Sample sd, matching scaler() / FastRowScale: n/(n-1) correction.
+    row_stat <- function(mat, what) {
+        v <- BPCells::matrix_stats(mat, row_stats = what)$row_stats
+        as.numeric(v[what, ])
+    }
+    row_mu <- function(mat) row_stat(mat, 'mean')
+    row_sd <- function(mat) {
+        s <- sqrt(pmax(row_stat(mat, 'variance'), 0))
+        s[s == 0] <- 1
+        s
+    }
+
+    # Per-group W, built once: needed both for the global statistics below
+    # and for each group's chain.
+    Wl <- lapply(seq_len(n_groups), function(gr)
+        if (has_groups) .buildWeightMatrix(group_knn[[gr]][[1]],
+                                           length(gidx[[gr]]))
+        else .buildWeightMatrix(knn_list[[1]], n_cells))
+
+    # Without split_scale the scaling parameters are global, so they are
+    # computed once over the whole matrix rather than per group. The H0 stats
+    # need XW over all cells, which is the block-diagonal assembly of the
+    # per-group products.
+    glob <- NULL
+    if (!split_scale && n_groups > 1L) {
+        XWall <- do.call(cbind, lapply(seq_len(n_groups), function(gr)
+            data_own[, gidx[[gr]], drop = FALSE] %*% Wl[[gr]]))
+        glob <- list(mo = row_mu(data_own), so = row_sd(data_own),
+                     mh = row_mu(XWall), sh = row_sd(XWall))
+        rm(XWall)
+    }
+
+    # The excess matrices come from the existing streaming kernels, which
+    # compute them per group without ever materialising XW.
+    exc <- list(NULL, NULL)
+    if (is.finite(scale_max)) {
+        op <- .banksy_lazy_setup(
+            data_own, knn_list = knn_list, group_knn = group_knn,
+            group_idx = group_idx, split_scale = split_scale,
+            scale_max = scale_max, verbose = FALSE)
+        exc <- op$excess
+        rm(op); gc(verbose = FALSE)
+    }
+
+    blocks <- vector('list', n_groups)
+    for (gr in seq_len(n_groups)) {
+        cid <- gidx[[gr]]
+        Xg <- if (has_groups) data_own[, cid, drop = FALSE] else data_own
+        XWg <- Xg %*% Wl[[gr]]
+
+        if (is.null(glob)) {
+            mo <- row_mu(Xg);  so <- row_sd(Xg)
+            mh <- row_mu(XWg); sh <- row_sd(XWg)
+        } else {
+            mo <- glob$mo; so <- glob$so; mh <- glob$mh; sh <- glob$sh
+        }
+
+        zo <- BPCells::multiply_rows(BPCells::add_rows(Xg, -mo), 1 / so)
+        zh <- BPCells::multiply_rows(BPCells::add_rows(XWg, -mh), 1 / sh)
+        if (is.finite(scale_max)) {
+            zo <- .bpc_sub_excess(zo, exc[[1]], cid)
+            zh <- .bpc_sub_excess(zh, exc[[2]], cid)
+        }
+        blocks[[gr]] <- rbind(zo * lam[1], zh * lam[2])
+        if (verbose && (n_groups < 10 || gr %% 50 == 0 || gr == n_groups))
+            message('  chain: group ', gr, ' / ', n_groups)
+    }
+
+    M <- if (n_groups == 1L) blocks[[1]] else do.call(cbind, blocks)
+    rm(blocks)
+
+    if (verbose) message('Solving via BPCells::svds (k=', npcs,
+                         ', threads=', threads, ')')
+    s <- BPCells::svds(M, k = npcs, threads = threads)
+
+    # cbind-ing per group puts cells in group order; restore the original
+    # column order before returning.
+    V <- s$v
+    if (has_groups) {
+        ord <- unlist(gidx, use.names = FALSE)
+        Vo <- matrix(0, n_cells, npcs)
+        Vo[ord, ] <- V
+        V <- Vo
+    }
+
+    .lazy_assemble(s$u, V, s$d, npcs, n_cells, gene_names, cell_names)
+}
+
 # Single-shot lazy PCA: setup then one solve. Called by
 # SeuratWrappers::RunBanksy via ':::'. For several lambdas use
 # .banksy_lazy_setup once and .banksy_lazy_solve per value.
@@ -553,11 +700,20 @@ banksy_gpu_status <- function(reset = FALSE) {
                                    split_scale = FALSE,
                                    scale_max = 10,
                                    seed = NULL,
-                                   pca_backend = c("cpp", "r"),
+                                   pca_backend = c("cpp", "r", "bpcells"),
                                    num_cores = NULL,
                                    verbose = TRUE) {
 
-    pca_backend <- match.arg(pca_backend, c("cpp", "r"))
+    pca_backend <- match.arg(pca_backend, c("cpp", "r", "bpcells"))
+    # bpcells never builds the operator, so dispatch before setup
+    if (pca_backend == "bpcells")
+        return(.banksy_bpcells_pca(
+            data_own, knn_list = knn_list, group_knn = group_knn,
+            group_idx = group_idx, lambda = lambda, npcs = npcs,
+            split_scale = split_scale, scale_max = scale_max,
+            threads = as.integer(Sys.getenv("BANKSY_SVDS_THREADS", "1")),
+            verbose = verbose))
+
     # Before the build, so an impossible npcs fails as fast as it used to
     .checkLazyNpcs(npcs, nrow(data_own), ncol(data_own))
 

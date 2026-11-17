@@ -39,6 +39,7 @@
 #' @param pca_backend A string scalar specifying the PCA backend when
 #'   \code{lazy=TRUE}. \code{"cpp"} (default) uses C++ irlba for lower memory
 #'   and faster runtime. \code{"r"} uses R's irlba package.
+#'   \code{"bpcells"} uses the experimental BPCells SVD backend.
 #' @param coord_names A string vector specifying the names in \code{colData}
 #'   corresponding to spatial coordinates. Only used when \code{lazy=TRUE}.
 #' @param k_geom An integer scalar specifying the number of neighbors to use.
@@ -80,7 +81,7 @@ runBanksyPCA <- function(se,
                          M = NULL,
                          seed = NULL,
                          lazy = TRUE,
-                         pca_backend = c("cpp", "r"),
+                         pca_backend = c("cpp", "r", "bpcells"),
                          coord_names = NULL,
                          k_geom = 15L,
                          spatial_mode = c("kNN_median", "kNN_r",
@@ -162,19 +163,30 @@ runBanksyPCA <- function(se,
 
         if (!is.null(group_knn)) knn_list <- NULL
         .checkLazyNpcs(npcs, nrow(data_own), ncol(data_own))
-        banksy_op <- .banksy_lazy_setup(
-            data_own, knn_list = knn_list, group_knn = group_knn,
-            group_idx = group_idx, split_scale = do_split_scale,
-            scale_max = Inf, num_cores = num_cores, verbose = verbose)
+        if (pca_backend != "bpcells") {
+            banksy_op <- .banksy_lazy_setup(
+                data_own, knn_list = knn_list, group_knn = group_knn,
+                group_idx = group_idx, split_scale = do_split_scale,
+                scale_max = Inf, num_cores = num_cores, verbose = verbose)
+        }
 
         for (lam in lambda) {
             if (verbose && length(lambda) > 1L)
                 message('--- lambda = ', lam, ' ---')
             name <- sprintf("PCA_M0_lam%s", lam)
 
-            result <- .banksy_lazy_solve(
-                banksy_op, lambda = lam, npcs = npcs, seed = seed,
-                pca_backend = pca_backend, verbose = verbose)
+            result <- if (pca_backend == "bpcells") {
+                .banksy_lazy_pca_core(
+                    data_own, knn_list = knn_list, group_knn = group_knn,
+                    group_idx = group_idx, lambda = lam, npcs = npcs,
+                    split_scale = do_split_scale, scale_max = Inf, seed = seed,
+                    pca_backend = pca_backend, num_cores = num_cores,
+                    verbose = verbose)
+            } else {
+                .banksy_lazy_solve(
+                    banksy_op, lambda = lam, npcs = npcs, seed = seed,
+                    pca_backend = pca_backend, verbose = verbose)
+            }
 
             pca_x <- result$embeddings
             percentVar <- 100 * result$stdev^2 / result$total_var

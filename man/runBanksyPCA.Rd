@@ -15,7 +15,7 @@ runBanksyPCA(
   M = NULL,
   seed = NULL,
   lazy = TRUE,
-  pca_backend = c("cpp", "r"),
+  pca_backend = c("cpp", "r", "bpcells"),
   coord_names = NULL,
   k_geom = 15L,
   spatial_mode = c("kNN_median", "kNN_r", "kNN_rn", "kNN_rank", "kNN_unif", "rNN_gauss"),
@@ -63,7 +63,8 @@ materializing the full BANKSY matrix. Default TRUE.}
 
 \item{pca_backend}{A string scalar specifying the PCA backend when
 \code{lazy=TRUE}. \code{"cpp"} (default) uses C++ irlba for lower memory
-and faster runtime. \code{"r"} uses R's irlba package.}
+and faster runtime. \code{"r"} uses R's irlba package.
+\code{"bpcells"} uses the experimental BPCells SVD backend.}
 
 \item{coord_names}{A string vector specifying the names in \code{colData}
 corresponding to spatial coordinates. Only used when \code{lazy=TRUE}.}
