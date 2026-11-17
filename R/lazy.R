@@ -9,45 +9,8 @@
 #
 # Ported from SeuratWrappers::RunBanksy lazy path.
 
-# Core lazy PCA: framework-agnostic (no Seurat, no SE dependencies).
-# Both Banksy::runBanksyLazyPCA and SeuratWrappers::RunBanksy call this.
-#
-# @param data_own dgCMatrix of expression data (genes x cells)
-# @param knn_list list of kNN data.tables (single-matrix path)
-# @param group_knn per-group kNN list (grouped path, NULL if ungrouped)
-# @param group_idx list of integer vectors mapping group -> cell indices
-# @param lambda numeric spatial weight in [0,1]
-# @param npcs integer number of PCs to compute
-# @param seed integer seed. NULL uses a fixed deterministic starting vector;
-#   supplying a seed draws a random one instead, reproducibly
-# @param split_scale logical whether to scale per group
-# @param scale_max numeric upper bound for scaled values. Caps the upper tail
-#   only, matching Seurat's ScaleData. Keeps the excess sparse: a zero entry
-#   scales to -mu/sd < 0 and can never exceed the cap.
-# @param pca_backend character "cpp" or "r"
-# @param verbose logical
-#
-# @return list(embeddings, loadings, stdev, total_var)
-.banksy_lazy_pca_core <- function(data_own,
-                                   knn_list = NULL,
-                                   group_knn = NULL,
-                                   group_idx = NULL,
-                                   lambda,
-                                   npcs = 50L,
-                                   split_scale = FALSE,
-                                   scale_max = 10,
-                                   seed = NULL,
-                                   pca_backend = c("cpp", "r"),
-                                   verbose = TRUE) {
-
-    n_genes <- nrow(data_own)
-    n_cells <- ncol(data_own)
-    gene_names <- rownames(data_own)
-    cell_names <- colnames(data_own)
-    lambdas <- getLambdas(lambda, n_harmonics = 1)
-    has_groups <- !is.null(group_knn)
-
-    # Validate npcs
+# Validate npcs before the operator is built
+.checkLazyNpcs <- function(npcs, n_genes, n_cells) {
     max_npcs <- min(2L * n_genes, n_cells) - 1L
     if (npcs >= max_npcs) {
         stop('npcs (', npcs, ') must be < min(2*n_genes, n_cells) = ',
@@ -56,6 +19,56 @@
     if (min(2L * n_genes, n_cells) < 6L) {
         stop('lazy PCA requires at least 3 genes and 6 cells')
     }
+    invisible(TRUE)
+}
+
+# Read disk-backed groups in batches to bound the fork results in flight.
+.materialize_groups <- function(data_own, group_idx, num_cores, verbose) {
+    one <- function(cid) as(data_own[, cid, drop = FALSE], 'dgCMatrix')
+    nc <- if (is.null(num_cores)) 1L else as.integer(num_cores)
+    if (is.na(nc) || nc < 1L) nc <- 1L
+    if (nc == 1L || length(group_idx) <= 1L || .Platform$OS.type == 'windows')
+        return(lapply(group_idx, one))
+
+    if (!inherits(data_own, 'IterableMatrix')) {
+        if (verbose) message('  Group materialization: sequential ',
+                             '(num_cores applies to disk-backed input only)')
+        return(lapply(group_idx, one))
+    }
+
+    if (verbose) message('  Parallel group materialization: ', nc, ' cores')
+    out <- vector('list', length(group_idx))
+    blocks <- split(seq_along(group_idx),
+                    ceiling(seq_along(group_idx) / nc))
+    for (b in blocks) {
+        got <- parallel::mclapply(group_idx[b], one, mc.cores = nc)
+        # mclapply returns try-error rather than stopping
+        bad <- vapply(got, inherits, logical(1), 'try-error')
+        if (any(bad))
+            stop('per-group materialization failed in ', sum(bad),
+                 ' of ', length(bad), ' groups in a block: ',
+                 conditionMessage(attr(got[[which(bad)[1]]], 'condition')))
+        out[b] <- got
+        rm(got); gc(verbose = FALSE)
+    }
+    out
+}
+
+# Build the operator before applying the lambda weights.
+.banksy_lazy_setup <- function(data_own,
+                               knn_list = NULL,
+                               group_knn = NULL,
+                               group_idx = NULL,
+                               split_scale = FALSE,
+                               scale_max = 10,
+                               num_cores = NULL,
+                               verbose = TRUE) {
+
+    n_genes <- nrow(data_own)
+    n_cells <- ncol(data_own)
+    gene_names <- rownames(data_own)
+    cell_names <- colnames(data_own)
+    has_groups <- !is.null(group_knn)
 
     if (has_groups) .checkGroupIdx(group_idx)
 
@@ -70,8 +83,7 @@
         if (verbose) message('Building per-group expression matrices')
 
         # Materialize per-group dgCMatrix
-        gcm_list <- lapply(group_idx, function(cid)
-            as(data_own[, cid], 'dgCMatrix'))
+        gcm_list <- .materialize_groups(data_own, group_idx, num_cores, verbose)
 
         own_result <- .lazy_own_scaling(NULL, split_scale, group_idx,
                                         groups = NULL, ugroups = NULL,
@@ -111,13 +123,14 @@
             W_list = W_list, w_slots = w_slots,
             mu = list(own_result$mu, h0_result$mu),
             sd = list(own_result$sd, h0_result$sd),
-            lam = lambdas,
+            lam = NULL,
             excess = list(own_result$excess, h0_result$excess),
             valid = list(own_result$valid, h0_result$valid),
             has_groups = TRUE,
             split_scale = split_scale,
             group_idx = group_idx,
-            n_genes = n_genes, n_cells = n_cells
+            n_genes = n_genes, n_cells = n_cells,
+            gene_names = gene_names, cell_names = cell_names
         ))
         rm(own_result, h0_result)
     } else {
@@ -143,13 +156,14 @@
             gcm = data_own, W = W,
             mu = list(own_result$mu, h0_result$mu),
             sd = list(own_result$sd, h0_result$sd),
-            lam = lambdas,
+            lam = NULL,
             excess = list(own_result$excess, h0_result$excess),
             valid = list(own_result$valid, h0_result$valid),
             has_groups = FALSE,
             split_scale = split_scale,
             group_idx = group_idx,
-            n_genes = n_genes, n_cells = n_cells
+            n_genes = n_genes, n_cells = n_cells,
+            gene_names = gene_names, cell_names = cell_names
         ))
         rm(own_result, h0_result)
     }
@@ -157,10 +171,41 @@
     # Reclaim memory before iterative solve
     gc(verbose = FALSE)
 
+    banksy_op
+}
+
+# Solve for one lambda against an operator from .banksy_lazy_setup.
+#
+# @param banksy_op a BanksyLazy operator
+# @param lambda numeric spatial weight in [0,1]
+# @param npcs integer number of PCs to compute
+# @param seed integer seed. NULL uses a fixed deterministic starting vector;
+#   supplying a seed draws a random one instead, reproducibly
+# @param pca_backend character "cpp" or "r"
+# @param verbose logical
+#
+# @return list(embeddings, loadings, stdev, total_var)
+.banksy_lazy_solve <- function(banksy_op,
+                               lambda,
+                               npcs = 50L,
+                               seed = NULL,
+                               pca_backend = c("cpp", "r"),
+                               verbose = TRUE) {
+
+    n_genes <- banksy_op$n_genes
+    n_cells <- banksy_op$n_cells
+    gene_names <- banksy_op$gene_names
+    cell_names <- banksy_op$cell_names
+
+    .checkLazyNpcs(npcs, n_genes, n_cells)
+
+    # The one place lambda enters
+    banksy_op$lam <- getLambdas(lambda, n_harmonics = 1)
+
     # SVD solve. Without a seed both backends start from a fixed vector, so the
-    # lazy path is deterministic.
+    # Seed here, not in setup, so every lambda starts from the same vector
     verbose.seed(seed)
-    pca_backend <- match.arg(pca_backend, c("cpp", "r"))
+    pca_backend <- match.arg(pca_backend)
     if (pca_backend == "cpp") {
         # irlba algorithm with C++ Q buffer management.
         # Ported from irlba::irlba R source. The implicit restart rotates
@@ -359,23 +404,63 @@
                             v = .lazy_start_vector(n_cells, seed = seed))
     }
 
+    .lazy_assemble(pca$u, pca$v, pca$d, npcs, n_cells,
+                   gene_names, cell_names)
+}
+
+# Singular triplets to embeddings / loadings / stdev
+.lazy_assemble <- function(U, V, d, npcs, n_cells, gene_names, cell_names) {
     # Cell embeddings: V * D
-    embeddings <- sweep(pca$v, 2, pca$d, `*`)
+    embeddings <- sweep(V, 2, d, `*`)
     rownames(embeddings) <- cell_names
     colnames(embeddings) <- paste0('PC', seq_len(npcs))
 
     # Feature loadings
-    loadings <- pca$u
+    loadings <- U
     feat_names <- c(gene_names, paste0(gene_names, '.m0'))
     rownames(loadings) <- feat_names
     colnames(loadings) <- paste0('PC', seq_len(npcs))
 
-    # Percent variance
-    total_var <- sum(pca$d^2)
-    stdev <- pca$d / sqrt(max(1, n_cells - 1))
-
     list(embeddings = embeddings, loadings = loadings,
-         stdev = stdev, total_var = total_var)
+         stdev = d / sqrt(max(1, n_cells - 1)),
+         total_var = sum(d^2))
+}
+
+# Single-shot lazy PCA: setup then one solve. Called by
+# SeuratWrappers::RunBanksy via ':::'. For several lambdas use
+# .banksy_lazy_setup once and .banksy_lazy_solve per value.
+#
+# @inheritParams .banksy_lazy_setup
+# @param lambda numeric spatial weight in [0,1]
+# @param npcs integer number of PCs to compute
+# @param seed integer seed, as in .banksy_lazy_solve
+# @param pca_backend character "cpp" or "r"
+#
+# @return list(embeddings, loadings, stdev, total_var)
+.banksy_lazy_pca_core <- function(data_own,
+                                   knn_list = NULL,
+                                   group_knn = NULL,
+                                   group_idx = NULL,
+                                   lambda,
+                                   npcs = 50L,
+                                   split_scale = FALSE,
+                                   scale_max = 10,
+                                   seed = NULL,
+                                   pca_backend = c("cpp", "r"),
+                                   num_cores = NULL,
+                                   verbose = TRUE) {
+
+    pca_backend <- match.arg(pca_backend, c("cpp", "r"))
+    # Before the build, so an impossible npcs fails as fast as it used to
+    .checkLazyNpcs(npcs, nrow(data_own), ncol(data_own))
+
+    banksy_op <- .banksy_lazy_setup(
+        data_own, knn_list = knn_list, group_knn = group_knn,
+        group_idx = group_idx, split_scale = split_scale,
+        scale_max = scale_max, num_cores = num_cores, verbose = verbose)
+
+    .banksy_lazy_solve(banksy_op, lambda = lambda, npcs = npcs, seed = seed,
+                       pca_backend = pca_backend, verbose = verbose)
 }
 
 # Reject empty groups: the C++ scaling kernels divide by group size, so a

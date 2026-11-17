@@ -359,7 +359,8 @@ computeNeighbors <- function(locs,
                              spatial_mode = "kNN_median", k_geom = 15, n = 2,
                              sigma = 1.5, alpha = 0.05, k_spatial = 100,
                              sample_size = NULL, sample_renorm = TRUE,
-                             seed = NULL, dimensions = "all", verbose = FALSE) {
+                             seed = NULL, dimensions = "all", verbose = FALSE,
+                             compute_phi = TRUE) {
     from <- to <- phi <- NULL
     locs <- as.matrix(locs)
     kernelRadius <- sqrt(-ncol(locs) * log(alpha))
@@ -379,7 +380,9 @@ computeNeighbors <- function(locs,
             locs = locs, k_geom = k_geom, verbose = verbose)
                     )
     
-    knnDF[, phi := getPhi(locs, from, to), by = from][]
+    # Only needed for harmonics. by = from is required: getPhi's sweep()
+    # needs constant STATS rows
+    if (compute_phi) knnDF[, phi := getPhi(locs, from, to), by = from][]
     if (!is.null(sample_size)) {
         if (verbose) message("Subsampling to ", sample_size, " neighbors")
         knnDF <- subsampler(knnDF,

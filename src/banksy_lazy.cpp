@@ -91,77 +91,104 @@ NumericMatrix banksy_forward_cpp(
         int sz = ((IntegerVector)group_idx_list[gr]).size();
         if (sz > max_ng) max_ng = sz;
     }
-    std::vector<double> x_g(max_ng * k);
-    std::vector<double> Wx(max_ng * k);
-    std::vector<double> own_g(ng * k);
-    std::vector<double> h0_g(ng * k);
-
+    // Extract the Rcpp list data before entering the parallel region.
+    std::vector<const int*>    p_cid(n_groups), p_gmi(n_groups), p_gmp(n_groups);
+    std::vector<const int*>    p_wi(n_groups), p_wp(n_groups);
+    std::vector<const double*> p_gmx(n_groups), p_wx(n_groups);
+    std::vector<int>           p_ng(n_groups), p_wncol(n_groups);
     for (int gr = 0; gr < n_groups; gr++) {
         IntegerVector cid_r = group_idx_list[gr];
-        int n_g = cid_r.size();
-        const int* cid = cid_r.begin();
-
-        // Per-group gcm slots
         IntegerVector gmi_r = gcm_i_list[gr];
         IntegerVector gmp_r = gcm_p_list[gr];
         NumericVector gmx_r = gcm_x_list[gr];
-        const int* gmi = gmi_r.begin();
-        const int* gmp = gmp_r.begin();
-        const double* gmx = gmx_r.begin();
+        IntegerVector wi_r  = W_i_list[gr];
+        IntegerVector wp_r  = W_p_list[gr];
+        NumericVector wx_r  = W_x_list[gr];
+        p_cid[gr] = cid_r.begin();  p_ng[gr]    = cid_r.size();
+        p_gmi[gr] = gmi_r.begin();  p_gmp[gr]   = gmp_r.begin();
+        p_gmx[gr] = gmx_r.begin();  p_wncol[gr] = W_ncol_vec[gr];
+        p_wi[gr]  = wi_r.begin();   p_wp[gr]    = wp_r.begin();
+        p_wx[gr]  = wx_r.begin();
+    }
 
-        IntegerVector wi = W_i_list[gr];
-        IntegerVector wp = W_p_list[gr];
-        NumericVector wx = W_x_list[gr];
-        int w_ncol = W_ncol_vec[gr];
+    #pragma omp parallel if (n_groups > 1 && (long long)n_cells * k >= omp_min_work())
+    {
+        std::vector<double> x_g(max_ng * k);
+        std::vector<double> Wx(max_ng * k);
+        std::vector<double> own_g(ng * k);
+        std::vector<double> h0_g(ng * k);
+        std::vector<double> own_l(ng * k, 0.0);
+        std::vector<double> h0_l(ng * k, 0.0);
 
-        // x_g = x[cid, ] (cid maps group-local → global)
-        for (int kk = 0; kk < k; kk++)
-            for (int c = 0; c < n_g; c++)
-                x_g[c + kk * n_g] = x[cid[c] - 1 + kk * n_cells];
+        #pragma omp for schedule(dynamic, 1) nowait
+        for (int gr = 0; gr < n_groups; gr++) {
+            const int* cid = p_cid[gr];
+            const int n_g = p_ng[gr];
+            const int* gmi = p_gmi[gr];
+            const int* gmp = p_gmp[gr];
+            const double* gmx = p_gmx[gr];
+            const int* wi_b = p_wi[gr];
+            const int* wp_b = p_wp[gr];
+            const double* wx_b = p_wx[gr];
+            int w_ncol = p_wncol[gr];
 
-        // Wx = W_gr %*% x_g
-        std::memset(Wx.data(), 0, n_g * k * sizeof(double));
-        csc_full_matmul_accum(wi.begin(), wp.begin(), wx.begin(),
-                              n_g, w_ncol, x_g.data(), k, Wx.data());
-
-        // own_g = gcm_gr %*% x_g (direct per-group access)
-        std::memset(own_g.data(), 0, ng * k * sizeof(double));
-        csc_full_matmul_accum(gmi, gmp, gmx, ng, n_g,
-                              x_g.data(), k, own_g.data());
-
-        // h0_g = gcm_gr %*% Wx
-        std::memset(h0_g.data(), 0, ng * k * sizeof(double));
-        csc_full_matmul_accum(gmi, gmp, gmx, ng, n_g,
-                              Wx.data(), k, h0_g.data());
-
-        if (split_scale) {
-            std::vector<double> cs(k, 0.0);
+            // x_g = x[cid, ] (cid maps group-local → global)
             for (int kk = 0; kk < k; kk++)
                 for (int c = 0; c < n_g; c++)
-                    cs[kk] += x_g[c + kk * n_g];
+                    x_g[c + kk * n_g] = x[cid[c] - 1 + kk * n_cells];
 
-            const double* mu_o = &mu_own_mat[gr * ng];
-            const double* sd_o = &sd_own_mat[gr * ng];
-            const double* mu_h = &mu_h0_mat[gr * ng];
-            const double* sd_h = &sd_h0_mat[gr * ng];
+            // Wx = W_gr %*% x_g
+            std::memset(Wx.data(), 0, n_g * k * sizeof(double));
+            csc_full_matmul_accum(wi_b, wp_b, wx_b,
+                                  n_g, w_ncol, x_g.data(), k, Wx.data());
 
-            for (int r = 0; r < ng; r++) {
-                double sdo = sd_o[r];
-                double sdh = sd_h[r];
-                for (int kk = 0; kk < k; kk++) {
-                    own_g[r + kk * ng] =
-                        (own_g[r + kk * ng] - mu_o[r] * cs[kk]) / sdo;
-                    h0_g[r + kk * ng] =
-                        (h0_g[r + kk * ng] - mu_h[r] * cs[kk]) / sdh;
+            // own_g = gcm_gr %*% x_g (direct per-group access)
+            std::memset(own_g.data(), 0, ng * k * sizeof(double));
+            csc_full_matmul_accum(gmi, gmp, gmx, ng, n_g,
+                                  x_g.data(), k, own_g.data());
+
+            // h0_g = gcm_gr %*% Wx
+            std::memset(h0_g.data(), 0, ng * k * sizeof(double));
+            csc_full_matmul_accum(gmi, gmp, gmx, ng, n_g,
+                                  Wx.data(), k, h0_g.data());
+
+            if (split_scale) {
+                std::vector<double> cs(k, 0.0);
+                for (int kk = 0; kk < k; kk++)
+                    for (int c = 0; c < n_g; c++)
+                        cs[kk] += x_g[c + kk * n_g];
+
+                const double* mu_o = &mu_own_mat[gr * ng];
+                const double* sd_o = &sd_own_mat[gr * ng];
+                const double* mu_h = &mu_h0_mat[gr * ng];
+                const double* sd_h = &sd_h0_mat[gr * ng];
+
+                for (int r = 0; r < ng; r++) {
+                    double sdo = sd_o[r];
+                    double sdh = sd_h[r];
+                    for (int kk = 0; kk < k; kk++) {
+                        own_g[r + kk * ng] =
+                            (own_g[r + kk * ng] - mu_o[r] * cs[kk]) / sdo;
+                        h0_g[r + kk * ng] =
+                            (h0_g[r + kk * ng] - mu_h[r] * cs[kk]) / sdh;
+                    }
                 }
+            }
+
+            for (int i = 0; i < ng * k; i++) {
+                own_l[i] += own_g[i];
+                h0_l[i] += h0_g[i];
             }
         }
 
-        for (int i = 0; i < ng * k; i++) {
-            own[i] += own_g[i];
-            h0[i] += h0_g[i];
+        #pragma omp critical
+        {
+            for (int i = 0; i < ng * k; i++) {
+                own[i] += own_l[i];
+                h0[i] += h0_l[i];
+            }
         }
-    }
+    }  // omp parallel
 
     double lam_own = lam[0];
     double lam_h0 = lam[1];

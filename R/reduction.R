@@ -15,7 +15,7 @@
 #' \code{SingleCellExperiment} or \code{SummarizedExperiment}
 #'   object with \code{computeBanksy} ran (not required when \code{lazy=TRUE}).
 #' @param use_agf A logical vector specifying whether to use the AGF for
-#'   computing principal components. Ignored when \code{lazy=TRUE}.
+#'   computing principal components. Requires \code{lazy=FALSE} for positive harmonics.
 #' @param lambda A numeric vector in \eqn{\in [0,1]} specifying a spatial
 #'   weighting parameter. Larger values (e.g. 0.8) incorporate more spatial
 #'   neighborhood and find spatial domains, while smaller values (e.g. 0.2)
@@ -31,12 +31,11 @@
 #'   When \code{lazy=TRUE}, also used for per-group kNN computation.
 #' @param M Advanced usage. An integer vector specifying the highest azimuthal
 #'   Fourier harmonic to use. If specified, overwrites the \code{use_agf}
-#'   argument. Ignored when \code{lazy=TRUE}.
-#' @param seed Seed for PCA. If not specified, no seed is set; when
-#'   \code{lazy=TRUE} the solver then starts from a fixed vector and is
-#'   reproducible. Supply a seed to vary that starting vector instead.
+#'   argument. Requires \code{lazy=FALSE} for positive harmonics.
+#' @param seed Seed for PCA. The C++ and R lazy solvers use a fixed starting
+#'   vector by default. Supply a seed to vary the starting vector.
 #' @param lazy A logical scalar. If TRUE, compute PCA directly without
-#'   materializing the full BANKSY matrix. Default FALSE.
+#'   materializing the full BANKSY matrix. Default TRUE.
 #' @param pca_backend A string scalar specifying the PCA backend when
 #'   \code{lazy=TRUE}. \code{"cpp"} (default) uses C++ irlba for lower memory
 #'   and faster runtime. \code{"r"} uses R's irlba package.
@@ -49,8 +48,9 @@
 #' @param split_scale A logical scalar specifying whether to scale features
 #'   per group. Only used when \code{lazy=TRUE} and \code{group} is not NULL.
 #' @param num_cores An integer scalar specifying the number of cores for
-#'   parallel kNN via mclapply. Only used when \code{lazy=TRUE} and
-#'   \code{group} is not NULL.
+#'   parallel kNN and per-group matrix materialization via mclapply. The
+#'   latter is forked for disk-backed input only. Only used when
+#'   \code{lazy=TRUE} and \code{group} is not NULL. Defaults to sequential.
 #' @param verbose A logical scalar specifying verbosity.
 #' @param ... Additional arguments passed to \code{computeNeighbors} when
 #'   \code{lazy=TRUE}.
@@ -105,8 +105,10 @@ runBanksyPCA <- function(se,
             if (verbose) message('Using assay: ', assay_name)
         }
 
+        # Leave an IterableMatrix alone: coercing it would pull the whole
+        # assay into memory, which is what disk-backed input avoids
         data_own <- assay(se, assay_name)
-        if (!inherits(data_own, 'dgCMatrix'))
+        if (!inherits(data_own, c('dgCMatrix', 'IterableMatrix')))
             data_own <- as(data_own, 'dgCMatrix')
 
         locs <- getLocs(se, coord_names)
@@ -130,44 +132,48 @@ runBanksyPCA <- function(se,
             group_locs <- lapply(group_idx, function(cid)
                 locs[cid, , drop = FALSE])
 
-            if (!is.null(num_cores) && num_cores > 1L) {
+            if (!is.null(num_cores) && num_cores > 1L &&
+                .Platform$OS.type != 'windows') {
                 if (verbose) message('  Parallel kNN: mclapply (',
                                      num_cores, ' cores)')
                 group_knn <- parallel::mclapply(group_locs, function(loc_slice)
                     lapply(k_geom, function(kg)
                         computeNeighbors(loc_slice,
                             spatial_mode = spatial_mode, k_geom = kg,
-                            verbose = FALSE, ...)),
+                            verbose = FALSE, compute_phi = FALSE, ...)),
                     mc.cores = num_cores)
             } else {
                 group_knn <- lapply(group_locs, function(loc_slice)
                     lapply(k_geom, function(kg)
                         computeNeighbors(loc_slice,
                             spatial_mode = spatial_mode, k_geom = kg,
-                            verbose = FALSE, ...)))
+                            verbose = FALSE, compute_phi = FALSE, ...)))
             }
             rm(group_locs)
         } else {
+            # lazy = TRUE stops above unless M = 0
             knn_list <- lapply(k_geom, function(kg)
                 computeNeighbors(locs, spatial_mode = spatial_mode,
-                                 k_geom = kg, verbose = verbose, ...))
+                                 k_geom = kg, verbose = verbose,
+                                 compute_phi = FALSE, ...))
             group_knn <- NULL
             group_idx <- NULL
         }
 
-        # Run lazy PCA for each lambda value
+        if (!is.null(group_knn)) knn_list <- NULL
+        .checkLazyNpcs(npcs, nrow(data_own), ncol(data_own))
+        banksy_op <- .banksy_lazy_setup(
+            data_own, knn_list = knn_list, group_knn = group_knn,
+            group_idx = group_idx, split_scale = do_split_scale,
+            scale_max = Inf, num_cores = num_cores, verbose = verbose)
+
         for (lam in lambda) {
             if (verbose && length(lambda) > 1L)
                 message('--- lambda = ', lam, ' ---')
             name <- sprintf("PCA_M0_lam%s", lam)
 
-            result <- .banksy_lazy_pca_core(
-                data_own,
-                knn_list = if (is.null(group)) knn_list else NULL,
-                group_knn = group_knn, group_idx = group_idx,
-                lambda = lam, npcs = npcs,
-                split_scale = do_split_scale,
-                scale_max = Inf, seed = seed,
+            result <- .banksy_lazy_solve(
+                banksy_op, lambda = lam, npcs = npcs, seed = seed,
                 pca_backend = pca_backend, verbose = verbose)
 
             pca_x <- result$embeddings

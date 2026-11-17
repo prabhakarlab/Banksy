@@ -31,7 +31,7 @@ runBanksyPCA(
   object with \code{computeBanksy} ran (not required when \code{lazy=TRUE}).}
 
 \item{use_agf}{A logical vector specifying whether to use the AGF for
-computing principal components. Ignored when \code{lazy=TRUE}.}
+computing principal components. Requires \code{lazy=FALSE} for positive harmonics.}
 
 \item{lambda}{A numeric vector in \eqn{\in [0,1]} specifying a spatial
 weighting parameter. Larger values (e.g. 0.8) incorporate more spatial
@@ -53,14 +53,13 @@ When \code{lazy=TRUE}, also used for per-group kNN computation.}
 
 \item{M}{Advanced usage. An integer vector specifying the highest azimuthal
 Fourier harmonic to use. If specified, overwrites the \code{use_agf}
-argument. Ignored when \code{lazy=TRUE}.}
+argument. Requires \code{lazy=FALSE} for positive harmonics.}
 
-\item{seed}{Seed for PCA. If not specified, no seed is set; when
-\code{lazy=TRUE} the solver then starts from a fixed vector and is
-reproducible. Supply a seed to vary that starting vector instead.}
+\item{seed}{Seed for PCA. The C++ and R lazy solvers use a fixed starting
+vector by default. Supply a seed to vary the starting vector.}
 
 \item{lazy}{A logical scalar. If TRUE, compute PCA directly without
-materializing the full BANKSY matrix. Default FALSE.}
+materializing the full BANKSY matrix. Default TRUE.}
 
 \item{pca_backend}{A string scalar specifying the PCA backend when
 \code{lazy=TRUE}. \code{"cpp"} (default) uses C++ irlba for lower memory
@@ -79,8 +78,9 @@ computation. Only used when \code{lazy=TRUE}.}
 per group. Only used when \code{lazy=TRUE} and \code{group} is not NULL.}
 
 \item{num_cores}{An integer scalar specifying the number of cores for
-parallel kNN via mclapply. Only used when \code{lazy=TRUE} and
-\code{group} is not NULL.}
+parallel kNN and per-group matrix materialization via mclapply. The
+latter is forked for disk-backed input only. Only used when
+\code{lazy=TRUE} and \code{group} is not NULL. Defaults to sequential.}
 
 \item{verbose}{A logical scalar specifying verbosity.}
 
