@@ -206,6 +206,8 @@
     # Seed here, not in setup, so every lambda starts from the same vector
     verbose.seed(seed)
     pca_backend <- match.arg(pca_backend)
+    if (pca_backend == "cpp" && .banksy_sp_open(banksy_op, 1L, verbose))
+        on.exit(.banksy_sp_close(), add = TRUE)
     if (pca_backend == "cpp") {
         # irlba algorithm with C++ Q buffer management.
         # Ported from irlba::irlba R source. The implicit restart rotates
@@ -424,6 +426,111 @@
     list(embeddings = embeddings, loadings = loadings,
          stdev = d / sqrt(max(1, n_cells - 1)),
          total_var = sum(d^2))
+}
+
+# --- optional cuSPARSE backing for the lazy operator (cpp backend) ---------
+# X and W stay resident on the device; only Lanczos vectors cross PCIe
+#
+# Declines to the CPU kernels when the operator will not fit on the device
+.banksy_sp <- new.env(parent = emptyenv())
+.banksy_sp$sym <- NULL
+.banksy_sp$active <- FALSE
+# ever_active and reason persist past .banksy_sp_close(), which clears active
+.banksy_sp$ever_active <- FALSE
+.banksy_sp$reason <- 'not attempted'
+
+# Reset per measurement, so each run reports its own GPU status.
+banksy_gpu_status <- function(reset = FALSE) {
+    out <- list(used = isTRUE(.banksy_sp$ever_active), reason = .banksy_sp$reason)
+    if (reset) { .banksy_sp$ever_active <- FALSE
+                 .banksy_sp$reason <- 'not attempted' }
+    out
+}
+
+.banksy_sp_open <- function(A, max_k = 1L, verbose = TRUE) {
+    decline <- function(why) { .banksy_sp$reason <- why; FALSE }
+    lib <- Sys.getenv('BANKSY_CUSPARSE_LIB', unset = '')
+    if (!nzchar(lib)) return(decline('BANKSY_CUSPARSE_LIB unset'))
+    if (!file.exists(lib)) return(decline('BANKSY_CUSPARSE_LIB does not exist'))
+    if (!isTRUE(A$has_groups)) return(decline('operator has no groups'))
+    if (is.null(A$gcm_slots) || is.null(A$w_slots))
+        return(decline('operator slots not materialised'))
+
+    # Decline before touching the host: the .C() call below re-materialises
+    # the operator in host memory, so an oversized dataset OOMs instead of
+    # falling back to CPU. Budget matches banksy_sp_init.
+    nnz_x <- sum(vapply(A$gcm_slots$x, length, numeric(1)))
+    nnz_w <- sum(vapply(A$w_slots$x, length, numeric(1)))
+    ncol_tot <- sum(vapply(A$group_idx, length, numeric(1)))
+    need <- nnz_x * 12 + nnz_w * 12 +            # (int32 index + double value)
+            (ncol_tot + length(A$group_idx)) * 4 * 2 +   # xp / wp
+            ncol_tot * 4 +                       # cid
+            2 * A$n_cells * max_k * 8            # g_x, g_out
+    cap <- as.numeric(Sys.getenv('BANKSY_CUSPARSE_HBM_GB', unset = '141')) * 1024^3
+    if (need > cap)
+        return(decline(sprintf('operator needs %.0f GB on device, cap %.0f GB',
+                               need / 1024^3, cap / 1024^3)))
+
+    # .C() rejects vectors longer than 2^31-1 and init passes unlist()ed
+    # indices for every group. Binds well below the HBM ceiling.
+    imax <- .Machine$integer.max
+    if (nnz_x > imax || nnz_w > imax || ncol_tot > imax)
+        return(decline(sprintf(
+            'operator has %.2fe9 non-zeros; .C() caps vectors at %.2fe9 (~%.1fM cells)',
+            max(nnz_x, nnz_w) / 1e9, imax / 1e9, imax / 195 / 1e6)))
+
+    if (is.null(.banksy_sp$sym)) {
+        info <- tryCatch(dyn.load(lib), error = function(e) NULL)
+        if (is.null(info)) {
+            warning('BANKSY_CUSPARSE_LIB set but could not be loaded; ',
+                    'using CPU kernels', call. = FALSE)
+            return(decline('library failed to dyn.load'))
+        }
+        .banksy_sp$sym <- lapply(
+            c(init = 'banksy_sp_init', scaling = 'banksy_sp_scaling',
+              fwd = 'banksy_sp_forward', adj = 'banksy_sp_adjoint',
+              free = 'banksy_sp_free'),
+            function(nm) getNativeSymbolInfo(nm, PACKAGE = info))
+    }
+
+    gs <- A$gcm_slots; ws <- A$w_slots
+    ngr <- length(A$group_idx)
+    n_g <- vapply(A$group_idx, length, integer(1))
+    st <- .C(.banksy_sp$sym$init,
+             as.integer(ngr), as.integer(A$n_genes), as.integer(A$n_cells),
+             as.integer(max_k),
+             as.integer(unlist(gs$i, use.names = FALSE)),
+             as.integer(unlist(gs$p, use.names = FALSE)),
+             as.double(unlist(gs$x, use.names = FALSE)),
+             as.integer(unlist(ws$i, use.names = FALSE)),
+             as.integer(unlist(ws$p, use.names = FALSE)),
+             as.double(unlist(ws$x, use.names = FALSE)),
+             as.integer(unlist(A$group_idx, use.names = FALSE)),
+             as.integer(n_g),
+             as.integer(vapply(gs$x, length, integer(1))),
+             as.integer(vapply(ws$x, length, integer(1))))
+
+    split <- isTRUE(A$split_scale)
+    .C(.banksy_sp$sym$scaling, as.integer(split),
+       as.double(if (split) A$mu[[1]] else 0),
+       as.double(if (split) A$sd[[1]] else 1),
+       as.double(if (split) A$mu[[2]] else 0),
+       as.double(if (split) A$sd[[2]] else 1),
+       as.integer(ngr))
+
+    .banksy_sp$active <- TRUE
+    .banksy_sp$ever_active <- TRUE
+    .banksy_sp$reason <- 'active'
+    if (verbose) message('  sparse matvecs on GPU (cuSPARSE, operator resident)')
+    TRUE
+}
+
+.banksy_sp_close <- function() {
+    if (isTRUE(.banksy_sp$active)) {
+        .C(.banksy_sp$sym$free)
+        .banksy_sp$active <- FALSE
+    }
+    invisible(NULL)
 }
 
 # Single-shot lazy PCA: setup then one solve. Called by
@@ -967,6 +1074,24 @@ methods::setMethod("%*%", methods::signature(x = "ANY", y = "BanksyLazy"),
 }
 
 .banksy_forward <- function(A, x, k) {
+    if (isTRUE(.banksy_sp$active)) {
+        ng <- A$n_genes
+        raw <- matrix(.C(.banksy_sp$sym$fwd, as.double(x), as.integer(k),
+                         out = double(2 * ng * k))$out, 2 * ng, k)
+        own <- raw[seq_len(ng), , drop = FALSE]
+        h0 <- raw[ng + seq_len(ng), , drop = FALSE]
+        if (!A$split_scale) {
+            cs <- colSums(x)
+            own <- (own - outer(A$mu[[1]], cs)) / A$sd[[1]]
+            h0 <- (h0 - outer(A$mu[[2]], cs)) / A$sd[[2]]
+        }
+        own <- A$lam[1] * own; h0 <- A$lam[2] * h0
+        if (!is.null(A$excess[[1]]))
+            own <- own - A$lam[1] * .as_base(A$excess[[1]] %*% x)
+        if (!is.null(A$excess[[2]]))
+            h0 <- h0 - A$lam[2] * .as_base(A$excess[[2]] %*% x)
+        return(rbind(own, h0))
+    }
     if (isTRUE(A$has_groups)) {
         ws <- A$w_slots
         gs_i <- A$gcm_slots$i
@@ -1033,6 +1158,30 @@ methods::setMethod("%*%", methods::signature(x = "ANY", y = "BanksyLazy"),
     ng <- A$n_genes
     xo <- x[1:ng, , drop = FALSE]
     xh <- x[(ng+1):(2*ng), , drop = FALSE]
+
+    if (isTRUE(.banksy_sp$active)) {
+        # With split_scale the device applies each group's sd / mu inside the
+        # loop (they vary by group, so they cannot be corrected afterwards);
+        # without it, the inputs are pre-scaled here and the device shift is
+        # zero.
+        uo <- if (A$split_scale) xo else xo / A$sd[[1]]
+        uh <- if (A$split_scale) xh else xh / A$sd[[2]]
+        r <- matrix(.C(.banksy_sp$sym$adj, as.double(uo), as.double(uh),
+                       as.integer(k), as.double(A$lam),
+                       out = double(as.double(A$n_cells) * k))$out,
+                    A$n_cells, k)
+        if (!A$split_scale) {
+            adj_o <- colSums(A$mu[[1]] * uo)
+            adj_h <- colSums(A$mu[[2]] * uh)
+            r <- r - matrix(A$lam[1] * adj_o + A$lam[2] * adj_h,
+                            A$n_cells, k, byrow = TRUE)
+        }
+        if (!is.null(A$excess[[1]]))
+            r <- r - A$lam[1] * .as_base(crossprod(A$excess[[1]], xo))
+        if (!is.null(A$excess[[2]]))
+            r <- r - A$lam[2] * .as_base(crossprod(A$excess[[2]], xh))
+        return(r)
+    }
 
     if (isTRUE(A$has_groups)) {
         ws <- A$w_slots

@@ -63,7 +63,8 @@ Suggests:
     ExperimentHub,
     spatialLIBD,
     BiocStyle,
-    BPCells
+    BPCells,
+    withr
 VignetteBuilder: knitr
 Config/testthat/edition: 3
 Collate:

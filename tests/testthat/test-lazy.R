@@ -224,6 +224,30 @@ test_that("lazy PCA rejects empty groups", {
     )
 })
 
+test_that("the cuSPARSE operator matches the CPU kernels", {
+    lib <- Sys.getenv("BANKSY_CUSPARSE_LIB", unset = "")
+    skip_if(!nzchar(lib) || !file.exists(lib), "cuSPARSE library not built")
+    locs <- Banksy:::getLocs(spe, NULL)
+    counts <- as(SummarizedExperiment::assay(spe, "counts"), "dgCMatrix")
+    cid <- split(seq_len(ncol(counts)), spe$cluster)
+    gknn <- lapply(cid, function(ci) list(Banksy:::computeNeighbors(
+        locs[ci, , drop = FALSE], spatial_mode = "kNN_median",
+        k_geom = k_geom_group, verbose = FALSE)))
+    for (ss in c(TRUE, FALSE)) {
+        op <- suppressMessages(Banksy:::.banksy_lazy_setup(
+            counts, group_knn = gknn, group_idx = unname(cid),
+            split_scale = ss, scale_max = 10, verbose = FALSE))
+        cpu <- withr::with_envvar(c(BANKSY_CUSPARSE_LIB = ""),
+            suppressMessages(Banksy:::.banksy_lazy_solve(
+                op, lambda = lambda, npcs = npcs, verbose = FALSE)))
+        gpu <- suppressMessages(Banksy:::.banksy_lazy_solve(
+            op, lambda = lambda, npcs = npcs, verbose = FALSE))
+        expect_equal(gpu$stdev, cpu$stdev, tolerance = 1e-6,
+                     info = paste("split_scale =", ss))
+        expect_gt(subspace_overlap(gpu$embeddings, cpu$embeddings), 0.99)
+    }
+})
+
 test_that("compute_phi = FALSE changes nothing the M=0 path reads", {
     locs <- Banksy:::getLocs(spe, NULL)
     with_phi <- Banksy:::computeNeighbors(
