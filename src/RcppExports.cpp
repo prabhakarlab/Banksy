@@ -199,6 +199,144 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// banksy_gram_moments
+List banksy_gram_moments(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, int genes);
+RcppExport SEXP _Banksy_banksy_gram_moments(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP genesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type xi(xiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type xp(xpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type xx(xxSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wi(wiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wp(wpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type wx(wxSEXP);
+    Rcpp::traits::input_parameter< int >::type genes(genesSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_moments(xi, xp, xx, wi, wp, wx, genes));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_accumulate
+List banksy_gram_accumulate(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, int genes, int chunk_size, NumericVector x_mu, NumericVector x_sd, NumericVector h_mu, NumericVector h_sd, double cap);
+RcppExport SEXP _Banksy_banksy_gram_accumulate(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP genesSEXP, SEXP chunk_sizeSEXP, SEXP x_muSEXP, SEXP x_sdSEXP, SEXP h_muSEXP, SEXP h_sdSEXP, SEXP capSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type xi(xiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type xp(xpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type xx(xxSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wi(wiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wp(wpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type wx(wxSEXP);
+    Rcpp::traits::input_parameter< int >::type genes(genesSEXP);
+    Rcpp::traits::input_parameter< int >::type chunk_size(chunk_sizeSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type x_mu(x_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type x_sd(x_sdSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type h_mu(h_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type h_sd(h_sdSEXP);
+    Rcpp::traits::input_parameter< double >::type cap(capSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_accumulate(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_standardize
+NumericMatrix banksy_gram_standardize(NumericMatrix block, NumericVector a_mu, NumericVector a_sd, NumericVector b_mu, NumericVector b_sd, double cells, bool symmetric);
+RcppExport SEXP _Banksy_banksy_gram_standardize(SEXP blockSEXP, SEXP a_muSEXP, SEXP a_sdSEXP, SEXP b_muSEXP, SEXP b_sdSEXP, SEXP cellsSEXP, SEXP symmetricSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type block(blockSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type a_mu(a_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type a_sd(a_sdSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type b_mu(b_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type b_sd(b_sdSEXP);
+    Rcpp::traits::input_parameter< double >::type cells(cellsSEXP);
+    Rcpp::traits::input_parameter< bool >::type symmetric(symmetricSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_standardize(block, a_mu, a_sd, b_mu, b_sd, cells, symmetric));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_matrix
+NumericMatrix banksy_gram_matrix(NumericMatrix own, NumericMatrix cross, NumericMatrix nbr, NumericVector weights);
+RcppExport SEXP _Banksy_banksy_gram_matrix(SEXP ownSEXP, SEXP crossSEXP, SEXP nbrSEXP, SEXP weightsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type own(ownSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type cross(crossSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type nbr(nbrSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type weights(weightsSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_matrix(own, cross, nbr, weights));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_project_clipped
+NumericMatrix banksy_gram_project_clipped(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, NumericMatrix own, NumericMatrix nbr, int chunk, NumericVector x_mu, NumericVector x_sd, NumericVector h_mu, NumericVector h_sd, double cap);
+RcppExport SEXP _Banksy_banksy_gram_project_clipped(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP ownSEXP, SEXP nbrSEXP, SEXP chunkSEXP, SEXP x_muSEXP, SEXP x_sdSEXP, SEXP h_muSEXP, SEXP h_sdSEXP, SEXP capSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type xi(xiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type xp(xpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type xx(xxSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wi(wiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wp(wpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type wx(wxSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type own(ownSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type nbr(nbrSEXP);
+    Rcpp::traits::input_parameter< int >::type chunk(chunkSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type x_mu(x_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type x_sd(x_sdSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type h_mu(h_muSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type h_sd(h_sdSEXP);
+    Rcpp::traits::input_parameter< double >::type cap(capSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_project_clipped(xi, xp, xx, wi, wp, wx, own, nbr, chunk, x_mu, x_sd, h_mu, h_sd, cap));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_project
+NumericMatrix banksy_gram_project(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, NumericMatrix own, NumericMatrix nbr, NumericVector offset);
+RcppExport SEXP _Banksy_banksy_gram_project(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP ownSEXP, SEXP nbrSEXP, SEXP offsetSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type xi(xiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type xp(xpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type xx(xxSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wi(wiSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type wp(wpSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type wx(wxSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type own(ownSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type nbr(nbrSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type offset(offsetSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_project(xi, xp, xx, wi, wp, wx, own, nbr, offset));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_eigen
+List banksy_gram_eigen(NumericMatrix gram, int npcs);
+RcppExport SEXP _Banksy_banksy_gram_eigen(SEXP gramSEXP, SEXP npcsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type gram(gramSEXP);
+    Rcpp::traits::input_parameter< int >::type npcs(npcsSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_eigen(gram, npcs));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_median_weights
+List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances);
+RcppExport SEXP _Banksy_banksy_gram_median_weights(SEXP neighborsSEXP, SEXP distancesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerMatrix >::type neighbors(neighborsSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type distances(distancesSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_median_weights(neighbors, distances));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_Banksy_banksy_forward_cpp", (DL_FUNC) &_Banksy_banksy_forward_cpp, 19},
@@ -211,6 +349,14 @@ static const R_CallMethodDef CallEntries[] = {
     {"_Banksy_lanczos_reorth", (DL_FUNC) &_Banksy_lanczos_reorth, 4},
     {"_Banksy_lanczos_norm", (DL_FUNC) &_Banksy_lanczos_norm, 1},
     {"_Banksy_lanczos_extract", (DL_FUNC) &_Banksy_lanczos_extract, 5},
+    {"_Banksy_banksy_gram_moments", (DL_FUNC) &_Banksy_banksy_gram_moments, 7},
+    {"_Banksy_banksy_gram_accumulate", (DL_FUNC) &_Banksy_banksy_gram_accumulate, 13},
+    {"_Banksy_banksy_gram_standardize", (DL_FUNC) &_Banksy_banksy_gram_standardize, 7},
+    {"_Banksy_banksy_gram_matrix", (DL_FUNC) &_Banksy_banksy_gram_matrix, 4},
+    {"_Banksy_banksy_gram_project_clipped", (DL_FUNC) &_Banksy_banksy_gram_project_clipped, 14},
+    {"_Banksy_banksy_gram_project", (DL_FUNC) &_Banksy_banksy_gram_project, 9},
+    {"_Banksy_banksy_gram_eigen", (DL_FUNC) &_Banksy_banksy_gram_eigen, 2},
+    {"_Banksy_banksy_gram_median_weights", (DL_FUNC) &_Banksy_banksy_gram_median_weights, 2},
     {NULL, NULL, 0}
 };
 

@@ -8,23 +8,10 @@
 #endif
 #include <cstring>
 #include <vector>
-#include <cstdlib>
+
+#include "banksy_omp.h"
 
 using namespace Rcpp;
-
-// ── OpenMP work threshold ───────────────────────────────────────────────────
-// Team creation costs more than a small region saves, and the solver issues
-// many tiny regions (lanczos_reorth opens 4*ncols per call). Regions below
-// this iteration count run serially; above it they parallelize as before.
-// Override with BANKSY_OMP_MIN_WORK; 0 disables the guard.
-static long long omp_min_work() {
-    static const long long v = [] {
-        const char* e = std::getenv("BANKSY_OMP_MIN_WORK");
-        if (e == nullptr || *e == '\0') return 50000LL;
-        return std::atoll(e);
-    }();
-    return v;
-}
 
 // ── Helper: full-matrix CSC matmul (no column subset) ───────────────────────
 // result[nrow x k] += mat %*% rhs[ncol x k]
@@ -682,4 +669,3 @@ NumericMatrix lanczos_extract(NumericVector Q, NumericMatrix vectors,
     }
     return V;
 }
-

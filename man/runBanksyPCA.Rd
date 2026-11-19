@@ -15,20 +15,26 @@ runBanksyPCA(
   M = NULL,
   seed = NULL,
   lazy = TRUE,
-  pca_backend = c("cpp", "r", "bpcells"),
+  pca_backend = c("cpp", "r", "bpcells", "gram"),
   coord_names = NULL,
   k_geom = 15L,
   spatial_mode = c("kNN_median", "kNN_r", "kNN_rn", "kNN_rank", "kNN_unif", "rNN_gauss"),
   split_scale = TRUE,
   num_cores = NULL,
   verbose = TRUE,
-  ...
+  ...,
+  samples = NULL,
+  coordinates = NULL,
+  output_dir = NULL,
+  workers = NULL,
+  device = c("cpu", "cuda")
 )
 }
 \arguments{
 \item{se}{A \code{SpatialExperiment},
 \code{SingleCellExperiment} or \code{SummarizedExperiment}
-  object with \code{computeBanksy} ran (not required when \code{lazy=TRUE}).}
+  object with \code{computeBanksy} ran (not required when \code{lazy=TRUE}).
+  Omit \code{se} when you supply \code{samples}.}
 
 \item{use_agf}{A logical vector specifying whether to use the AGF for
 computing principal components. Requires \code{lazy=FALSE} for positive harmonics.}
@@ -64,7 +70,9 @@ materializing the full BANKSY matrix. Default TRUE.}
 \item{pca_backend}{A string scalar specifying the PCA backend when
 \code{lazy=TRUE}. \code{"cpp"} (default) uses C++ irlba for lower memory
 and faster runtime. \code{"r"} uses R's irlba package.
-\code{"bpcells"} uses the experimental BPCells SVD backend.}
+\code{"bpcells"} uses the experimental BPCells SVD and accepts expression
+in memory or on disk.
+\code{"gram"} computes PCA from the feature Gram matrix.}
 
 \item{coord_names}{A string vector specifying the names in \code{colData}
 corresponding to spatial coordinates. Only used when \code{lazy=TRUE}.}
@@ -76,21 +84,52 @@ Only used when \code{lazy=TRUE}.}
 computation. Only used when \code{lazy=TRUE}.}
 
 \item{split_scale}{A logical scalar specifying whether to scale features
-per group. Only used when \code{lazy=TRUE} and \code{group} is not NULL.}
+per group for lazy object input or per sample for \code{samples}.}
 
 \item{num_cores}{An integer scalar specifying the number of cores for
 parallel kNN and per-group matrix materialization via mclapply. The
 latter is forked for disk-backed input only. Only used when
-\code{lazy=TRUE} and \code{group} is not NULL. Defaults to sequential.}
+\code{lazy=TRUE}, \code{group} is not NULL, and the backend is not
+\code{"gram"}. Defaults to sequential.}
 
 \item{verbose}{A logical scalar specifying verbosity.}
 
 \item{...}{Additional arguments passed to \code{computeNeighbors} when
-\code{lazy=TRUE}.}
+\code{lazy=TRUE}. For Gram PCA, use \code{scale_max = 10} to cap
+z-scores at the SeuratWrappers default. Gram PCA uses no cap by default.}
+
+\item{samples}{A list of normalized genes-by-cells matrices or BPCells
+matrix directory paths. Use \code{pca_backend = "gram"}.
+Each sample must contain the same genes in the same order.}
+
+\item{coordinates}{For \code{samples}, a list of coordinate matrices or RDS
+file paths. Supply coordinates in the cell order of each sample.}
+
+\item{output_dir}{For \code{samples}, the path to a new directory for
+score files. The parent directory must exist. Omit it to return
+all scores in memory.}
+
+\item{workers}{For \code{samples}, the number of samples to process in
+parallel. By default, use up to eight workers, limited by the sample
+count and available CPUs. Multiple workers require directory paths,
+coordinate file paths, and \code{output_dir}. Set \code{workers = 1L}
+to process samples sequentially. GPU workers share the visible GPU.}
+
+\item{device}{The compute device for lazy PCA. Use \code{"cpu"} (default)
+or \code{"cuda"}. For \code{"cpp"}, CUDA accelerates sparse matrix
+products in grouped runs. Set \code{BANKSY_CUSPARSE_LIB} to the library path.
+For \code{"gram"}, set \code{BANKSY_GRAM_CUDA_LIB} to the CUDA library path.
+CUDA accelerates Gram accumulation, eigendecomposition, and capped score
+projection. With file input and output, it also computes capped split-scaling
+statistics. Samples with near-constant features use CPU statistics.}
 }
 \value{
 A SpatialExperiment / SingleCellExperiment / SummarizedExperiment
   object with PC coordinates in \code{reducedDims(se)}.
+  With \code{samples}, returns a list with one fit per lambda, cell counts,
+  the worker count, and timings. Each fit contains loadings, component standard deviations,
+  total variance, and score matrices or paths to score files. Each score
+  file contains the scores and input cell indices for one sample.
 }
 \description{
 Run PCA on a BANKSY matrix.
@@ -100,11 +139,10 @@ This function runs PCA on the BANKSY matrix
 (see \link[Banksy]{getBanksyMatrix}) with features scaled to zero mean and
 unit standard deviation.
 
-When \code{lazy=TRUE}, PCA is computed without materializing the full BANKSY
-matrix in memory using an implicit linear operator. This enables analysis of
-very large datasets (millions of cells). The lazy path does not require
-\code{\link{computeBanksy}} to be run first — it computes the kNN graph
-internally. Currently only supported for M=0 (no AGF).
+With \code{lazy=TRUE}, BANKSY computes the kNN graph and runs PCA without
+materializing the full BANKSY matrix. The default solver uses a linear
+operator for C++ Lanczos SVD. The Gram solver uses a matrix of feature
+cross-products. Both lazy solvers require \code{M=0} (no AGF).
 }
 \examples{
 data(rings)

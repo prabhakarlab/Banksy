@@ -55,6 +55,8 @@ test_that("lazy PCA matches the dense path", {
             lazy_pca(spe, k_geom = k_geom, pca_backend = backend), pca_name)
         expect_equal(dim(e_lazy), dim(e_dense))
         expect_gt(subspace_overlap(e_dense, e_lazy), 0.99)
+        expect_equal(attr(e_lazy, "percentVar")[seq_len(k_cmp)],
+                     attr(e_dense, "percentVar")[seq_len(k_cmp)], tolerance = 1e-5)
     }
 })
 
@@ -264,6 +266,19 @@ test_that("lazy PCA rejects empty groups", {
     )
 })
 
+test_that("lazy PCA validates the compute device", {
+    expect_error(runBanksyPCA(spe, device = "gpu"), "arg.*cpu.*cuda")
+    expect_error(runBanksyPCA(spe, lazy = FALSE, device = "cuda"), "CUDA requires lazy")
+    for (backend in c("r", "bpcells")) {
+        expect_error(runBanksyPCA(spe, pca_backend = backend, device = "cuda"),
+                     "CUDA requires pca_backend")
+    }
+    withr::local_envvar(c(BANKSY_CUSPARSE_LIB = ""))
+    expect_error(runBanksyPCA(spe, group = "cluster", device = "cuda",
+        k_geom = k_geom_group, npcs = npcs, verbose = FALSE),
+        "BANKSY_CUSPARSE_LIB unset")
+})
+
 test_that("the cuSPARSE operator matches the CPU kernels", {
     lib <- Sys.getenv("BANKSY_CUSPARSE_LIB", unset = "")
     skip_if(!nzchar(lib) || !file.exists(lib), "cuSPARSE library not built")
@@ -277,11 +292,12 @@ test_that("the cuSPARSE operator matches the CPU kernels", {
         op <- suppressMessages(Banksy:::.banksy_lazy_setup(
             counts, group_knn = gknn, group_idx = unname(cid),
             split_scale = ss, scale_max = 10, verbose = FALSE))
-        cpu <- withr::with_envvar(c(BANKSY_CUSPARSE_LIB = ""),
-            suppressMessages(Banksy:::.banksy_lazy_solve(
-                op, lambda = lambda, npcs = npcs, verbose = FALSE)))
+        cpu <- suppressMessages(Banksy:::.banksy_lazy_solve(
+            op, lambda = lambda, npcs = npcs, device = "cpu", verbose = FALSE))
+        expect_false(Banksy:::banksy_gpu_status()$used)
         gpu <- suppressMessages(Banksy:::.banksy_lazy_solve(
-            op, lambda = lambda, npcs = npcs, verbose = FALSE))
+            op, lambda = lambda, npcs = npcs, device = "cuda", verbose = FALSE))
+        expect_true(Banksy:::banksy_gpu_status()$used)
         expect_equal(gpu$stdev, cpu$stdev, tolerance = 1e-6,
                      info = paste("split_scale =", ss))
         expect_gt(subspace_overlap(gpu$embeddings, cpu$embeddings), 0.99)

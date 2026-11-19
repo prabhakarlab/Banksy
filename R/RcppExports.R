@@ -41,3 +41,35 @@ lanczos_extract <- function(Q, vectors, n, work, npcs) {
     .Call(`_Banksy_lanczos_extract`, Q, vectors, n, work, npcs)
 }
 
+banksy_gram_moments <- function(xi, xp, xx, wi, wp, wx, genes) {
+    .Call(`_Banksy_banksy_gram_moments`, xi, xp, xx, wi, wp, wx, genes)
+}
+
+banksy_gram_accumulate <- function(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap) {
+    .Call(`_Banksy_banksy_gram_accumulate`, xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap)
+}
+
+banksy_gram_standardize <- function(block, a_mu, a_sd, b_mu, b_sd, cells, symmetric) {
+    .Call(`_Banksy_banksy_gram_standardize`, block, a_mu, a_sd, b_mu, b_sd, cells, symmetric)
+}
+
+banksy_gram_matrix <- function(own, cross, nbr, weights) {
+    .Call(`_Banksy_banksy_gram_matrix`, own, cross, nbr, weights)
+}
+
+banksy_gram_project_clipped <- function(xi, xp, xx, wi, wp, wx, own, nbr, chunk, x_mu, x_sd, h_mu, h_sd, cap) {
+    .Call(`_Banksy_banksy_gram_project_clipped`, xi, xp, xx, wi, wp, wx, own, nbr, chunk, x_mu, x_sd, h_mu, h_sd, cap)
+}
+
+banksy_gram_project <- function(xi, xp, xx, wi, wp, wx, own, nbr, offset) {
+    .Call(`_Banksy_banksy_gram_project`, xi, xp, xx, wi, wp, wx, own, nbr, offset)
+}
+
+banksy_gram_eigen <- function(gram, npcs) {
+    .Call(`_Banksy_banksy_gram_eigen`, gram, npcs)
+}
+
+banksy_gram_median_weights <- function(neighbors, distances) {
+    .Call(`_Banksy_banksy_gram_median_weights`, neighbors, distances)
+}
+

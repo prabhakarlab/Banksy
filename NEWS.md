@@ -1,4 +1,38 @@
 
+# Version 1.9.6
+
++ Compute explained-variance percentages from the full BANKSY feature variance.
+  Lazy PCA reuses the scaling statistics and clipping corrections.
++ Lazy BANKSY PCA uses C++ Lanczos SVD on the CPU by default. With expression
+  on disk, Lanczos SVD ran on 100 million cells.
++ Add Gram eigendecomposition to lazy BANKSY PCA. The native interface accepts
+  BPCells directories and writes PC scores by sample.
++ Add `device = "cpu"` and `device = "cuda"` for C++ Lanczos and Gram PCA.
+  Disk-backed Gram PCA uses up to eight sample workers by default.
++ CUDA computes capped split-scaling statistics for file-based Gram PCA.
+  See `?runBanksyPCA` for the input formats and CUDA library settings.
++ In CPU benchmarks at 1 million, 5 million, and 10 million cells, Lanczos SVD
+  ran faster than Gram PCA with expression in RAM or on disk. With expression
+  in RAM at 10 million cells, Lanczos was 2.7 times as fast. The Gram job peaked
+  at 74 GiB of host RAM, compared with 189 GiB for the Lanczos job.
++ Benchmark disk-backed Gram PCA on tiled Xenium Prime expression.
+  Each job used one H200, eight CPU cores, and 160 GiB of host RAM.
+  Both configurations used CUDA covariance, eigendecomposition, and score
+  projection. The runs used 50 PCs and a scaling cap of 10.
+
+| Cells | CPU scaling PCA (s) | CUDA scaling PCA (s) | CUDA batch peak (GiB) |
+|---:|---:|---:|---:|
+| 1,221,372 | 34.5 | 27.6 | 17.4 |
+| 5,292,612 | 101.9 | 81.0 | 57.7 |
+| 10,178,100 | 174.0 | 130.8 | 89.9 |
+| 25,241,688 | 334.7 | 250.1 | 121.9 |
+| 50,076,252 | 656.8 | 509.2 | 160.0 |
+| 100,152,504 | 1181.7 | 881.7 | 160.0 |
+| 1,000,303,668 | 10892.3 | 8299.7 | 160.0 |
+
+The PCA times start with normalised BPCells input and include writing scores.
+The batch peaks include the file cache.
+
 # Version 1.9.5
 
 + Point the large-dataset documentation link at the SeuratWrappers upstream repository rather than a development fork

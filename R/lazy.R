@@ -125,6 +125,7 @@
             sd = list(own_result$sd, h0_result$sd),
             lam = NULL,
             excess = list(own_result$excess, h0_result$excess),
+            sum_squares = c(own_result$sum_squares, h0_result$sum_squares),
             valid = list(own_result$valid, h0_result$valid),
             has_groups = TRUE,
             split_scale = split_scale,
@@ -158,6 +159,7 @@
             sd = list(own_result$sd, h0_result$sd),
             lam = NULL,
             excess = list(own_result$excess, h0_result$excess),
+            sum_squares = c(own_result$sum_squares, h0_result$sum_squares),
             valid = list(own_result$valid, h0_result$valid),
             has_groups = FALSE,
             split_scale = split_scale,
@@ -190,7 +192,7 @@
                                npcs = 50L,
                                seed = NULL,
                                pca_backend = c("cpp", "r"),
-                               verbose = TRUE) {
+                               verbose = TRUE, device = NULL) {
 
     n_genes <- banksy_op$n_genes
     n_cells <- banksy_op$n_cells
@@ -206,8 +208,15 @@
     # Seed here, not in setup, so every lambda starts from the same vector
     verbose.seed(seed)
     pca_backend <- match.arg(pca_backend)
-    if (pca_backend == "cpp" && .banksy_sp_open(banksy_op, 1L, verbose))
-        on.exit(.banksy_sp_close(), add = TRUE)
+    if (!is.null(device)) banksy_gpu_status(reset = TRUE)
+    if (pca_backend == "cpp" && !identical(device, "cpu")) {
+        if (.banksy_sp_open(banksy_op, 1L, verbose)) {
+            on.exit(.banksy_sp_close(), add = TRUE)
+        } else if (identical(device, "cuda")) {
+            stop("CUDA for the C++ backend is unavailable: ", banksy_gpu_status()$reason,
+                 call. = FALSE)
+        }
+    }
     if (pca_backend == "cpp") {
         # irlba algorithm with C++ Q buffer management.
         # Ported from irlba::irlba R source. The implicit restart rotates
@@ -407,11 +416,11 @@
     }
 
     .lazy_assemble(pca$u, pca$v, pca$d, npcs, n_cells,
-                   gene_names, cell_names)
+                   gene_names, cell_names, sum(banksy_op$lam^2 * banksy_op$sum_squares))
 }
 
 # Singular triplets to embeddings / loadings / stdev
-.lazy_assemble <- function(U, V, d, npcs, n_cells, gene_names, cell_names) {
+.lazy_assemble <- function(U, V, d, npcs, n_cells, gene_names, cell_names, sum_squares) {
     # Cell embeddings: V * D
     embeddings <- sweep(V, 2, d, `*`)
     rownames(embeddings) <- cell_names
@@ -425,7 +434,7 @@
 
     list(embeddings = embeddings, loadings = loadings,
          stdev = d / sqrt(max(1, n_cells - 1)),
-         total_var = sum(d^2))
+         total_var = sum_squares / (n_cells - 1))
 }
 
 # --- optional cuSPARSE backing for the lazy operator (cpp backend) ---------
@@ -597,11 +606,13 @@ banksy_gpu_status <- function(reset = FALSE) {
         v <- BPCells::matrix_stats(mat, row_stats = what)$row_stats
         as.numeric(v[what, ])
     }
-    row_mu <- function(mat) row_stat(mat, 'mean')
-    row_sd <- function(mat) {
-        s <- sqrt(pmax(row_stat(mat, 'variance'), 0))
-        s[s == 0] <- 1
-        s
+    row_scale <- function(mat) {
+        mu <- row_stat(mat, 'mean')
+        sd <- sqrt(pmax(row_stat(mat, 'variance'), 0))
+        zero <- sd == 0
+        sd[zero] <- 1
+        list(mu = mu, sd = sd,
+             sum_squares = .lazy_scaled_ss(zero, ncol(mat), NULL))
     }
 
     # Per-group W, built once: needed both for the global statistics below
@@ -619,8 +630,7 @@ banksy_gpu_status <- function(reset = FALSE) {
     if (!split_scale && n_groups > 1L) {
         XWall <- do.call(cbind, lapply(seq_len(n_groups), function(gr)
             data_own[, gidx[[gr]], drop = FALSE] %*% Wl[[gr]]))
-        glob <- list(mo = row_mu(data_own), so = row_sd(data_own),
-                     mh = row_mu(XWall), sh = row_sd(XWall))
+        glob <- list(own = row_scale(data_own), h0 = row_scale(XWall))
         rm(XWall)
     }
 
@@ -636,6 +646,8 @@ banksy_gpu_status <- function(reset = FALSE) {
         rm(op); gc(verbose = FALSE)
     }
 
+    sum_squares <- if (is.null(glob)) c(0, 0) else
+        c(glob$own$sum_squares, glob$h0$sum_squares)
     blocks <- vector('list', n_groups)
     for (gr in seq_len(n_groups)) {
         cid <- gidx[[gr]]
@@ -643,14 +655,16 @@ banksy_gpu_status <- function(reset = FALSE) {
         XWg <- Xg %*% Wl[[gr]]
 
         if (is.null(glob)) {
-            mo <- row_mu(Xg);  so <- row_sd(Xg)
-            mh <- row_mu(XWg); sh <- row_sd(XWg)
+            own <- row_scale(Xg)
+            h0 <- row_scale(XWg)
+            sum_squares <- sum_squares + c(own$sum_squares, h0$sum_squares)
         } else {
-            mo <- glob$mo; so <- glob$so; mh <- glob$mh; sh <- glob$sh
+            own <- glob$own
+            h0 <- glob$h0
         }
 
-        zo <- BPCells::multiply_rows(BPCells::add_rows(Xg, -mo), 1 / so)
-        zh <- BPCells::multiply_rows(BPCells::add_rows(XWg, -mh), 1 / sh)
+        zo <- BPCells::multiply_rows(BPCells::add_rows(Xg, -own$mu), 1 / own$sd)
+        zh <- BPCells::multiply_rows(BPCells::add_rows(XWg, -h0$mu), 1 / h0$sd)
         if (is.finite(scale_max)) {
             zo <- .bpc_sub_excess(zo, exc[[1]], cid)
             zh <- .bpc_sub_excess(zh, exc[[2]], cid)
@@ -677,7 +691,9 @@ banksy_gpu_status <- function(reset = FALSE) {
         V <- Vo
     }
 
-    .lazy_assemble(s$u, V, s$d, npcs, n_cells, gene_names, cell_names)
+    sum_squares <- sum_squares - vapply(exc, .lazy_clip_ss, numeric(1), scale_max)
+    .lazy_assemble(s$u, V, s$d, npcs, n_cells, gene_names, cell_names,
+                   sum(lam^2 * sum_squares))
 }
 
 # Single-shot lazy PCA: setup then one solve. Called by
@@ -702,7 +718,7 @@ banksy_gpu_status <- function(reset = FALSE) {
                                    seed = NULL,
                                    pca_backend = c("cpp", "r", "bpcells"),
                                    num_cores = NULL,
-                                   verbose = TRUE) {
+                                   verbose = TRUE, device = NULL) {
 
     pca_backend <- match.arg(pca_backend, c("cpp", "r", "bpcells"))
     # bpcells never builds the operator, so dispatch before setup
@@ -723,7 +739,7 @@ banksy_gpu_status <- function(reset = FALSE) {
         scale_max = scale_max, num_cores = num_cores, verbose = verbose)
 
     .banksy_lazy_solve(banksy_op, lambda = lambda, npcs = npcs, seed = seed,
-                       pca_backend = pca_backend, verbose = verbose)
+                       pca_backend = pca_backend, verbose = verbose, device = device)
 }
 
 # Reject empty groups: the C++ scaling kernels divide by group size, so a
@@ -735,6 +751,21 @@ banksy_gpu_status <- function(reset = FALSE) {
         stop('group(s) with no cells: ', paste(empty, collapse = ', '),
              '. Check the grouping variable for NA values')
     }
+}
+
+# Each nonconstant feature contributes one unit of sample variance per group.
+.lazy_scaled_ss <- function(zero, n_cells, group_idx) {
+    if (is.matrix(zero))
+        sum((nrow(zero) - colSums(zero)) * (lengths(group_idx) - 1))
+    else
+        (length(zero) - sum(zero)) * (as.double(n_cells) - 1)
+}
+
+# Clipping a z-score from cap + excess to cap removes this sum of squares.
+.lazy_clip_ss <- function(excess, scale_max) {
+    if (is.null(excess)) return(0)
+    x <- excess@x
+    2 * scale_max * sum(x) + as.numeric(crossprod(x))
 }
 
 # Own expression scaling params + clipping excess
@@ -755,7 +786,6 @@ banksy_gpu_status <- function(reset = FALSE) {
                 n_c / (n_c - 1) * (Matrix::rowMeans(grp^2) - mu[, gr]^2), 0
             ))
         }
-        sd[sd == 0] <- 1
         # No cross-group valid mask: per-group centering already yields a 0
         # contribution for a gene in groups where it is constant, while keeping
         # its z-scored signal where it varies (matches the non-lazy scaler).
@@ -783,9 +813,13 @@ banksy_gpu_status <- function(reset = FALSE) {
                     (MatrixGenerics::rowMeans(data_own^2) - mu^2), 0
             ))
         }
-        sd[sd == 0] <- 1
         valid <- NULL
     }
+
+    zero <- sd == 0
+    sum_squares <- .lazy_scaled_ss(zero, n_cells, group_idx)
+    sd[zero] <- 1
+    rm(zero)
 
     # Compute clipping excess via C++ (no R temporaries)
     if (verbose) message('Computing clipping excess for own expression')
@@ -809,7 +843,8 @@ banksy_gpu_status <- function(reset = FALSE) {
                                    n_genes, n_cells, scale_max)
     }
 
-    list(mu = mu, sd = sd, valid = valid, excess = excess)
+    list(mu = mu, sd = sd, valid = valid, excess = excess,
+         sum_squares = sum_squares - .lazy_clip_ss(excess, scale_max))
 }
 
 .lazy_own_excess <- function(data_own, mu, sd, valid, split_scale, group_idx,
@@ -969,9 +1004,7 @@ banksy_gpu_status <- function(reset = FALSE) {
                 n_c / (n_c - 1) * (ss[, gr] / n_c - mu[, gr]^2), 0
             ))
         }
-        sd[sd == 0] <- 1
         valid <- NULL
-        thresh <- mu + scale_max * sd
     } else {
         mu <- numeric(n_genes)
         ss <- numeric(n_genes)
@@ -986,10 +1019,14 @@ banksy_gpu_status <- function(reset = FALSE) {
         }
         n_c <- as.double(n_cells)
         sd <- sqrt(pmax(n_c / (n_c - 1) * (ss / n_c - mu * mu), 0))
-        sd[sd == 0] <- 1
-        thresh <- mu + scale_max * sd
         valid <- NULL
     }
+
+    zero <- sd == 0
+    sum_squares <- .lazy_scaled_ss(zero, n_cells, group_idx)
+    sd[zero] <- 1
+    rm(zero)
+    thresh <- mu + scale_max * sd
 
     # Identify genes that need clipping
     if (split_scale) {
@@ -1004,7 +1041,8 @@ banksy_gpu_status <- function(reset = FALSE) {
     excess <- .lazy_h0_excess(data_own, W, mu, sd, split_scale, group_idx,
                               clip_genes, chunk_sz, n_genes, n_cells, scale_max)
 
-    list(mu = mu, sd = sd, valid = valid, excess = excess)
+    list(mu = mu, sd = sd, valid = valid, excess = excess,
+         sum_squares = sum_squares - .lazy_clip_ss(excess, scale_max))
 }
 
 .lazy_h0_excess <- function(data_own, W, mu, sd, split_scale, group_idx,
@@ -1102,7 +1140,6 @@ banksy_gpu_status <- function(reset = FALSE) {
                 n_c / (n_c - 1) * (ss_g[, gr] / n_c - mu[, gr]^2), 0
             ))
         }
-        sd[sd == 0] <- 1
         valid <- NULL
     } else {
         n_g_vec <- vapply(group_idx, length, integer(1))
@@ -1110,16 +1147,19 @@ banksy_gpu_status <- function(reset = FALSE) {
         ss <- rowSums(ss_g)
         n_c <- as.double(n_cells)
         sd <- sqrt(pmax(n_c / (n_c - 1) * (ss / n_c - mu * mu), 0))
-        sd[sd == 0] <- 1
         valid <- NULL
     }
 
+    zero <- sd == 0
+    sum_squares <- .lazy_scaled_ss(zero, n_cells, group_idx)
+    sd[zero] <- 1
+    rm(zero)
+    thresh <- mu + scale_max * sd
+
     # Identify clip genes
     if (split_scale) {
-        thresh <- mu + scale_max * sd
         clip_genes <- which(rowSums(max_g > thresh) > 0)
     } else {
-        thresh <- mu + scale_max * sd
         max_h0 <- apply(max_g, 1, max)
         clip_genes <- which(max_h0 > thresh)
     }
@@ -1143,7 +1183,8 @@ banksy_gpu_status <- function(reset = FALSE) {
         else NULL
     }
 
-    list(mu = mu, sd = sd, valid = valid, excess = excess)
+    list(mu = mu, sd = sd, valid = valid, excess = excess,
+         sum_squares = sum_squares - .lazy_clip_ss(excess, scale_max))
 }
 
 # The operator, as a class irlba can multiply.
@@ -1156,14 +1197,21 @@ banksy_gpu_status <- function(reset = FALSE) {
 # registered against it.
 #
 # contains = 'list' keeps every A$field access in this file working unchanged.
+#' Lazy BANKSY operator
+#'
+#' The operator represents the BANKSY matrix without storing it in full.
+#'
+#' @param x A lazy BANKSY operator or a matrix.
+#' @param y A matrix if \code{x} is a lazy operator, or a lazy operator otherwise.
+#' @return \code{dim()} returns the feature and cell counts.
+#'   Matrix multiplication returns the product.
+#' @keywords internal
 #' @importFrom methods setClass setMethod signature new as is slot
 #' @importFrom stats rnorm
 #' @exportClass BanksyLazy
 methods::setClass("BanksyLazy", contains = "list")
 
-#' @param x A BanksyLazy object
-#' @return Integer vector of length 2: c(2*n_genes, n_cells)
-#' @keywords internal
+#' @rdname BanksyLazy-class
 #' @exportMethod dim
 methods::setMethod("dim", "BanksyLazy",
                    function(x) c(x$n_genes * 2L, x$n_cells))
@@ -1185,10 +1233,12 @@ methods::setMethod("dim", "BanksyLazy",
 # .banksy_lazy_mult, which reads the operand order itself and sets the adjoint
 # flag -- the same call the mult hook made.
 #' @exportMethod %*%
+#' @rdname BanksyLazy-class
 methods::setMethod("%*%", methods::signature(x = "BanksyLazy", y = "ANY"),
                    function(x, y) .banksy_lazy_mult_gc(x, y))
 
 #' @exportMethod %*%
+#' @rdname BanksyLazy-class
 methods::setMethod("%*%", methods::signature(x = "ANY", y = "BanksyLazy"),
                    function(x, y) .banksy_lazy_mult_gc(x, y))
 
