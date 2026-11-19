@@ -569,10 +569,20 @@ computeHarmonics <- function(gcm, knn_df, M, center, verbose,
 # Build sparse weight matrix W from knn_df (M=0 only).
 # W[j, i] = w_ij (weight of neighbor j for cell i).
 .buildWeightMatrix <- function(knn_df, n_cells) {
+    if (inherits(knn_df, "dgCMatrix")) return(knn_df)
     sparseMatrix(
         i = knn_df[["to"]], j = knn_df[["from"]],
         x = knn_df[["weight"]], dims = c(n_cells, n_cells)
     )
+}
+
+.medianWeightMatrix <- function(locs, k_geom, threaded = TRUE) {
+    knn <- tryCatch(dbscan::kNN(as.matrix(locs), k = k_geom), error = function(e) {
+        stop("Not enough neighbours at k_geom=", k_geom, call. = FALSE)
+    })
+    slots <- banksy_gram_median_weights(knn$id, knn$dist, threaded)
+    new("dgCMatrix", i = slots$i, p = slots$p, x = slots$x,
+        Dim = rep.int(nrow(knn$id), 2L))
 }
 
 # Compute row-wise mean and sd of (gcm %*% W) without forming the full product.

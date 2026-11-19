@@ -27,7 +27,8 @@ runBanksyPCA(
   coordinates = NULL,
   output_dir = NULL,
   workers = NULL,
-  device = c("cpu", "cuda")
+  device = c("cpu", "cuda"),
+  scale_max = Inf
 )
 }
 \arguments{
@@ -95,8 +96,7 @@ latter is forked for disk-backed input only. Only used when
 \item{verbose}{A logical scalar specifying verbosity.}
 
 \item{...}{Additional arguments passed to \code{computeNeighbors} when
-\code{lazy=TRUE}. For Gram PCA, use \code{scale_max = 10} to cap
-z-scores at the SeuratWrappers default. Gram PCA uses no cap by default.}
+\code{lazy=TRUE}.}
 
 \item{samples}{A list of normalized genes-by-cells matrices or BPCells
 matrix directory paths. Use \code{pca_backend = "gram"}.
@@ -105,15 +105,16 @@ Each sample must contain the same genes in the same order.}
 \item{coordinates}{For \code{samples}, a list of coordinate matrices or RDS
 file paths. Supply coordinates in the cell order of each sample.}
 
-\item{output_dir}{For \code{samples}, the path to a new directory for
+\item{output_dir}{For lazy Gram PCA, the path to a new directory for
 score files. The parent directory must exist. Omit it to return
 all scores in memory.}
 
-\item{workers}{For \code{samples}, the number of samples to process in
-parallel. By default, use up to eight workers, limited by the sample
-count and available CPUs. Multiple workers require directory paths,
-coordinate file paths, and \code{output_dir}. Set \code{workers = 1L}
-to process samples sequentially. GPU workers share the visible GPU.}
+\item{workers}{Number of parallel workers for Gram PCA. With sample and
+coordinate files and \code{output_dir}, the default uses up to eight
+workers, limited by the sample count and available CPUs. With object input,
+set the worker count explicitly and supply a disk-backed BPCells assay
+and \code{output_dir}. Set \code{workers = 1L} for sequential processing.
+GPU workers share the visible GPU.}
 
 \item{device}{The compute device for lazy PCA. Use \code{"cpu"} (default)
 or \code{"cuda"}. For \code{"cpp"}, CUDA accelerates sparse matrix
@@ -122,10 +123,15 @@ For \code{"gram"}, set \code{BANKSY_GRAM_CUDA_LIB} to the CUDA library path.
 CUDA accelerates Gram accumulation, eigendecomposition, and capped score
 projection. With file input and output, it also computes capped split-scaling
 statistics. Samples with near-constant features use CPU statistics.}
+
+\item{scale_max}{Upper cap for z-scores in lazy PCA. The default is \code{Inf}.
+Use \code{10} to match SeuratWrappers.}
 }
 \value{
 A SpatialExperiment / SingleCellExperiment / SummarizedExperiment
   object with PC coordinates in \code{reducedDims(se)}.
+  With \code{output_dir}, the object records the score manifest path in
+  \code{metadata(se)$BANKSY_params$score_manifest}.
   With \code{samples}, returns a list with one fit per lambda, cell counts,
   the worker count, and timings. Each fit contains loadings, component standard deviations,
   total variance, and score matrices or paths to score files. Each score

@@ -69,7 +69,7 @@ banksy_gram_eigen <- function(gram, npcs) {
     .Call(`_Banksy_banksy_gram_eigen`, gram, npcs)
 }
 
-banksy_gram_median_weights <- function(neighbors, distances) {
-    .Call(`_Banksy_banksy_gram_median_weights`, neighbors, distances)
+banksy_gram_median_weights <- function(neighbors, distances, threaded = TRUE) {
+    .Call(`_Banksy_banksy_gram_median_weights`, neighbors, distances, threaded)
 }
 

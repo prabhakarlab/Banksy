@@ -57,21 +57,21 @@
 #'   \code{"gram"}. Defaults to sequential.
 #' @param verbose A logical scalar specifying verbosity.
 #' @param ... Additional arguments passed to \code{computeNeighbors} when
-#'   \code{lazy=TRUE}. For Gram PCA, use \code{scale_max = 10} to cap
-#'   z-scores at the SeuratWrappers default. Gram PCA uses no cap by default.
+#'   \code{lazy=TRUE}.
 #' @param samples A list of normalized genes-by-cells matrices or BPCells
 #'   matrix directory paths. Use \code{pca_backend = "gram"}.
 #'   Each sample must contain the same genes in the same order.
 #' @param coordinates For \code{samples}, a list of coordinate matrices or RDS
 #'   file paths. Supply coordinates in the cell order of each sample.
-#' @param output_dir For \code{samples}, the path to a new directory for
+#' @param output_dir For lazy Gram PCA, the path to a new directory for
 #'   score files. The parent directory must exist. Omit it to return
 #'   all scores in memory.
-#' @param workers For \code{samples}, the number of samples to process in
-#'   parallel. By default, use up to eight workers, limited by the sample
-#'   count and available CPUs. Multiple workers require directory paths,
-#'   coordinate file paths, and \code{output_dir}. Set \code{workers = 1L}
-#'   to process samples sequentially. GPU workers share the visible GPU.
+#' @param workers Number of parallel workers for Gram PCA. With sample and
+#'   coordinate files and \code{output_dir}, the default uses up to eight
+#'   workers, limited by the sample count and available CPUs. With object input,
+#'   set the worker count explicitly and supply a disk-backed BPCells assay
+#'   and \code{output_dir}. Set \code{workers = 1L} for sequential processing.
+#'   GPU workers share the visible GPU.
 #' @param device The compute device for lazy PCA. Use \code{"cpu"} (default)
 #'   or \code{"cuda"}. For \code{"cpp"}, CUDA accelerates sparse matrix
 #'   products in grouped runs. Set \code{BANKSY_CUSPARSE_LIB} to the library path.
@@ -79,6 +79,8 @@
 #'   CUDA accelerates Gram accumulation, eigendecomposition, and capped score
 #'   projection. With file input and output, it also computes capped split-scaling
 #'   statistics. Samples with near-constant features use CPU statistics.
+#' @param scale_max Upper cap for z-scores in lazy PCA. The default is \code{Inf}.
+#'   Use \code{10} to match SeuratWrappers.
 #'
 #' @importFrom irlba prcomp_irlba irlba
 #' @importFrom SingleCellExperiment reducedDim<-
@@ -88,6 +90,8 @@
 #'
 #' @return A SpatialExperiment / SingleCellExperiment / SummarizedExperiment
 #'   object with PC coordinates in \code{reducedDims(se)}.
+#'   With \code{output_dir}, the object records the score manifest path in
+#'   \code{metadata(se)$BANKSY_params$score_manifest}.
 #'   With \code{samples}, returns a list with one fit per lambda, cell counts,
 #'   the worker count, and timings. Each fit contains loadings, component standard deviations,
 #'   total variance, and score matrices or paths to score files. Each score
@@ -123,16 +127,19 @@ runBanksyPCA <- function(se,
                          coordinates = NULL,
                          output_dir = NULL,
                          workers = NULL,
-                         device = c("cpu", "cuda")) {
+                         device = c("cpu", "cuda"),
+                         scale_max = Inf) {
 
     device <- match.arg(device)
     if (!lazy && device == "cuda") stop("CUDA requires lazy = TRUE")
+    if (!is.null(output_dir) && !lazy) stop("output_dir requires lazy Gram PCA")
     if (!is.null(samples)) {
         if (!missing(se) || !lazy)
             stop("omit se and use lazy = TRUE with samples")
-    } else if (!is.null(coordinates) || !is.null(output_dir) ||
-               (!is.null(workers) && !isTRUE(workers == 1L))) {
-        stop("coordinates, output_dir, and multiple workers require samples")
+    } else {
+        if (!is.null(coordinates)) stop("coordinates requires samples")
+        if (is.null(output_dir) && !is.null(workers) && !isTRUE(workers == 1L))
+            stop("multiple workers require samples or a Gram output directory")
     }
 
     if (lazy) {
@@ -141,6 +148,11 @@ runBanksyPCA <- function(se,
             stop("lazy=TRUE only supports M=0 (no AGF). Use lazy=FALSE for AGF")
         spatial_mode <- match.arg(spatial_mode)
         pca_backend <- match.arg(pca_backend)
+        if (!is.null(output_dir) && pca_backend != "gram")
+            stop("output_dir requires lazy Gram PCA")
+        stopifnot("scale_max must be a non-negative number" =
+                      is.numeric(scale_max) && length(scale_max) == 1L &&
+                      !is.na(scale_max) && scale_max >= 0)
         if (device == "cuda" && !pca_backend %in% c("cpp", "gram"))
             stop("CUDA requires pca_backend = 'cpp' or 'gram'")
         stopifnot("lambda values must be in [0,1]" =
@@ -155,7 +167,7 @@ runBanksyPCA <- function(se,
                 lambda = lambda, npcs = npcs, split_scale = split_scale,
                 k_geom = k_geom, spatial_mode = spatial_mode, output_dir = output_dir,
                 verbose = verbose, device = device,
-                workers = workers, ...))
+                workers = workers, scale_max = scale_max, ...))
         }
 
         if (is.null(assay_name)) {
@@ -177,12 +189,18 @@ runBanksyPCA <- function(se,
             gram <- .runBanksyGram(data_own, locs, group = groups,
                 lambda = lambda, npcs = npcs, split_scale = do_split_scale,
                 k_geom = k_geom, spatial_mode = spatial_mode, verbose = verbose,
-                device = device, ...)
-            for (name in names(gram$fits)) {
-                fit <- gram$fits[[name]]
-                pca_x <- fit$embeddings
-                attr(pca_x, "percentVar") <- .pca_percent_var(fit$stdev^2, fit$total_var)
-                reducedDim(se, name) <- pca_x
+                device = device, scale_max = scale_max,
+                output_dir = output_dir, workers = workers, ...)
+            if (is.null(output_dir)) {
+                for (name in names(gram$fits)) {
+                    fit <- gram$fits[[name]]
+                    pca_x <- fit$embeddings
+                    attr(pca_x, "percentVar") <- .pca_percent_var(fit$stdev^2, fit$total_var)
+                    reducedDim(se, name) <- pca_x
+                }
+            } else {
+                metadata(se)$BANKSY_params$score_manifest <-
+                    file.path(gram$output_dir, "manifest.rds")
             }
             metadata(se)$BANKSY_params$lambda <- lambda
             metadata(se)$BANKSY_params$npcs <- npcs
@@ -190,11 +208,24 @@ runBanksyPCA <- function(se,
             return(se)
         }
 
+        direct_weights <- spatial_mode == "kNN_median" && ...length() == 0L
+        get_neighbors <- function(coords, verbose = FALSE, threaded = TRUE) {
+            lapply(k_geom, function(kg) {
+                if (direct_weights) return(.medianWeightMatrix(coords, kg, threaded))
+                computeNeighbors(coords, spatial_mode = spatial_mode, k_geom = kg,
+                                 verbose = verbose, compute_phi = FALSE, ...)
+            })
+        }
+
         # Compute kNN once (shared across lambda values)
         if (!is.null(group)) {
             groups_vec <- colData(se)[, group]
             ugroups <- unique(groups_vec)
-            group_idx <- lapply(ugroups, function(g) which(g == groups_vec))
+            group_idx <- if (anyNA(groups_vec)) {
+                lapply(ugroups, function(g) which(g == groups_vec))
+            } else {
+                unname(split(seq_along(groups_vec), match(groups_vec, ugroups)))
+            }
             # Before computeNeighbors, which fails obscurely on empty groups
             .checkGroupIdx(group_idx)
 
@@ -212,26 +243,15 @@ runBanksyPCA <- function(se,
                 .Platform$OS.type != 'windows') {
                 if (verbose) message('  Parallel kNN: mclapply (',
                                      num_cores, ' cores)')
-                group_knn <- parallel::mclapply(group_locs, function(loc_slice)
-                    lapply(k_geom, function(kg)
-                        computeNeighbors(loc_slice,
-                            spatial_mode = spatial_mode, k_geom = kg,
-                            verbose = FALSE, compute_phi = FALSE, ...)),
-                    mc.cores = num_cores)
+                group_knn <- parallel::mclapply(group_locs, get_neighbors,
+                    threaded = FALSE, mc.cores = num_cores)
             } else {
-                group_knn <- lapply(group_locs, function(loc_slice)
-                    lapply(k_geom, function(kg)
-                        computeNeighbors(loc_slice,
-                            spatial_mode = spatial_mode, k_geom = kg,
-                            verbose = FALSE, compute_phi = FALSE, ...)))
+                group_knn <- lapply(group_locs, get_neighbors)
             }
             rm(group_locs)
         } else {
             # lazy = TRUE stops above unless M = 0
-            knn_list <- lapply(k_geom, function(kg)
-                computeNeighbors(locs, spatial_mode = spatial_mode,
-                                 k_geom = kg, verbose = verbose,
-                                 compute_phi = FALSE, ...))
+            knn_list <- get_neighbors(locs, verbose)
             group_knn <- NULL
             group_idx <- NULL
         }
@@ -242,7 +262,7 @@ runBanksyPCA <- function(se,
             banksy_op <- .banksy_lazy_setup(
                 data_own, knn_list = knn_list, group_knn = group_knn,
                 group_idx = group_idx, split_scale = do_split_scale,
-                scale_max = Inf, num_cores = num_cores, verbose = verbose)
+                scale_max = scale_max, num_cores = num_cores, verbose = verbose)
         }
 
         for (lam in lambda) {
@@ -254,7 +274,7 @@ runBanksyPCA <- function(se,
                 .banksy_lazy_pca_core(
                     data_own, knn_list = knn_list, group_knn = group_knn,
                     group_idx = group_idx, lambda = lam, npcs = npcs,
-                    split_scale = do_split_scale, scale_max = Inf, seed = seed,
+                    split_scale = do_split_scale, scale_max = scale_max, seed = seed,
                     pca_backend = pca_backend, num_cores = num_cores,
                     verbose = verbose)
             } else {

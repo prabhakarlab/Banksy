@@ -266,6 +266,53 @@ test_that("Gram builds the same median-weighted graph directly", {
     }
 })
 
+test_that("Disk-backed Gram workers return scores in the original cell order", {
+    skip_if_not_installed("BPCells")
+    f <- gram_fixture()
+    disk <- BPCells::write_matrix_dir(f$x, file.path(withr::local_tempdir(), "matrix"))
+    disk <- log1p(disk)[-4L, , drop = FALSE]
+    fit <- function(x, workers = NULL, device = "cpu") {
+        Banksy:::.runBanksyGram(x, f$locs, group = f$group, npcs = 4L,
+            k_geom = 5L, scale_max = 2, workers = workers, verbose = FALSE,
+            parallel_bpcells = TRUE, gpu_scaling = TRUE, device = device)
+    }
+    ref <- fit(as(disk, "dgCMatrix"))$fits[[1L]]
+    parallel <- fit(disk, workers = 2L)
+    expect_identical(parallel$workers, 2L)
+    devices <- "cpu"
+    lib <- Sys.getenv("BANKSY_GRAM_CUDA_LIB")
+    if (nzchar(lib) && file.exists(lib)) devices <- c(devices, "cuda")
+    for (device in devices) {
+        scores <- if (device == "cpu") parallel else fit(disk, 2L, device)
+        scores <- scores$fits[[1L]]
+        expect_identical(rownames(scores$embeddings), colnames(f$x))
+        expect_equal(scores$stdev, ref$stdev, tolerance = 1e-9)
+        expect_gt(gram_overlap(scores$embeddings, ref$embeddings), 0.999999)
+    }
+})
+
+test_that("runBanksyPCA stores a disk score manifest for experiment objects", {
+    skip_if_not_installed("BPCells")
+    f <- gram_fixture()
+    work <- withr::local_tempdir()
+    disk <- BPCells::write_matrix_dir(f$x, file.path(work, "expression"))
+    se <- SpatialExperiment::SpatialExperiment(assays = list(data = disk),
+        spatialCoords = f$locs, colData = S4Vectors::DataFrame(group = f$group))
+    run <- function(...) runBanksyPCA(se, assay_name = "data", group = "group",
+        pca_backend = "gram", npcs = 4L, k_geom = 5L, scale_max = 2, verbose = FALSE, ...)
+    memory <- SingleCellExperiment::reducedDim(run(), "PCA_M0_lam0.2")
+    result <- run(output_dir = file.path(work, "scores"), workers = 2L)
+    manifest <- readRDS(S4Vectors::metadata(result)$BANKSY_params$score_manifest)
+    expect_length(SingleCellExperiment::reducedDimNames(result), 0L)
+    expect_identical(manifest$workers, 2L)
+    files <- file.path(manifest$output_dir, manifest$fits[[1L]]$score_files)
+    parts <- lapply(files, readRDS)
+    indices <- unlist(lapply(parts, `[[`, "cell_index"))
+    scores <- do.call(rbind, lapply(parts, `[[`, "scores"))
+    expect_identical(rownames(scores), rownames(memory)[indices])
+    expect_gt(gram_overlap(scores, memory[indices, ]), 0.999999)
+})
+
 test_that("Sparse CPU accumulation matches the dense cross-products", {
     set.seed(4)
     genes <- 128L

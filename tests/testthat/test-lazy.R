@@ -445,3 +445,13 @@ test_that("runBanksyPCA accepts a BPCells-backed assay", {
                                  k_geom = k_geom_group), pca_name)
     expect_gt(subspace_overlap(g_ram, g_bp), 0.99)
 })
+
+test_that("native Lanczos applies the requested scaling cap", {
+    args <- list(se = spe, group = "cluster", k_geom = k_geom_group, device = "cpu")
+    uncapped <- reducedDim(do.call(lazy_pca, args), pca_name)
+    capped <- reducedDim(do.call(lazy_pca, c(args, list(scale_max = 2))), pca_name)
+    gram <- reducedDim(do.call(lazy_pca, c(args, list(scale_max = 2,
+                                                     pca_backend = "gram"))), pca_name)
+    expect_gt(subspace_overlap(capped, gram), 0.999)
+    expect_false(isTRUE(all.equal(uncapped, capped)))
+})

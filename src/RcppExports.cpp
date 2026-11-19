@@ -326,14 +326,15 @@ BEGIN_RCPP
 END_RCPP
 }
 // banksy_gram_median_weights
-List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances);
-RcppExport SEXP _Banksy_banksy_gram_median_weights(SEXP neighborsSEXP, SEXP distancesSEXP) {
+List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances, bool threaded);
+RcppExport SEXP _Banksy_banksy_gram_median_weights(SEXP neighborsSEXP, SEXP distancesSEXP, SEXP threadedSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< IntegerMatrix >::type neighbors(neighborsSEXP);
     Rcpp::traits::input_parameter< NumericMatrix >::type distances(distancesSEXP);
-    rcpp_result_gen = Rcpp::wrap(banksy_gram_median_weights(neighbors, distances));
+    Rcpp::traits::input_parameter< bool >::type threaded(threadedSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_median_weights(neighbors, distances, threaded));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -356,7 +357,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_Banksy_banksy_gram_project_clipped", (DL_FUNC) &_Banksy_banksy_gram_project_clipped, 14},
     {"_Banksy_banksy_gram_project", (DL_FUNC) &_Banksy_banksy_gram_project, 9},
     {"_Banksy_banksy_gram_eigen", (DL_FUNC) &_Banksy_banksy_gram_eigen, 2},
-    {"_Banksy_banksy_gram_median_weights", (DL_FUNC) &_Banksy_banksy_gram_median_weights, 2},
+    {"_Banksy_banksy_gram_median_weights", (DL_FUNC) &_Banksy_banksy_gram_median_weights, 3},
     {NULL, NULL, 0}
 };
 

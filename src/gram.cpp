@@ -380,7 +380,8 @@ List banksy_gram_eigen(NumericMatrix gram, int npcs) {
 }
 
 // [[Rcpp::export]]
-List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances) {
+List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances,
+                               bool threaded = true) {
     const int cells = neighbors.nrow();
     const int k = neighbors.ncol();
     const long long edges = (long long)cells * k;
@@ -393,7 +394,7 @@ List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances
     int* cols = p.begin();
     double* weights = x.begin();
 
-    #pragma omp parallel if (edges >= omp_min_work())
+    #pragma omp parallel if (threaded && edges >= omp_min_work())
     {
         std::vector<std::pair<int, double>> column(k);
         #pragma omp for schedule(static)

@@ -2,7 +2,8 @@
                            npcs = 50L, split_scale = TRUE, scale_max = Inf,
                            k_geom = 15L, spatial_mode = "kNN_median",
                            chunk_size = 4096L, output_dir = NULL, verbose = TRUE,
-                           ..., device = c("cpu", "cuda"), workers = NULL) {
+                           ..., device = c("cpu", "cuda"), workers = NULL,
+                           parallel_bpcells = FALSE, gpu_scaling = FALSE) {
     if (!is.numeric(lambda) || !length(lambda) || anyNA(lambda) ||
         any(lambda < 0 | lambda > 1) || anyDuplicated(lambda))
         stop("lambda must contain distinct values in [0, 1]")
@@ -29,7 +30,10 @@
     paths <- function(x) is.list(x) && all(lengths(x) == 1L) &&
         all(vapply(x, is.character, logical(1)))
     disk_input <- !is.null(output_dir) && paths(data)
-    file_input <- disk_input && paths(coordinates)
+    bpcells_disk <- (parallel_bpcells || (!is.null(output_dir) && !is.null(workers))) &&
+        .gram_bpcells_on_disk(data)
+    file_input <- bpcells_disk || (disk_input && paths(coordinates))
+    if (parallel_bpcells && !file_input) workers <- NULL
     workers <- .gram_worker_count(workers, length(source$counts), file_input)
     accelerator <- if (device == "cuda") .gram_cuda_symbol() else NULL
     dirs <- .gram_directories(output_dir)
@@ -37,11 +41,24 @@
     if (!is.null(dirs$output))
         on.exit(unlink(dirs$output, recursive = TRUE), add = TRUE)
 
-    .gram_run(source = source, lambda = lambda, npcs = npcs,
-              split_scale = split_scale, scale_max = scale_max, k_geom = k_geom,
-              spatial_mode = spatial_mode, chunk_size = as.integer(chunk_size),
-              dirs = dirs, verbose = verbose, accelerator = accelerator,
-              workers = workers, disk_input = disk_input, ...)
+    run <- function(count) .gram_run(source = source, lambda = lambda, npcs = npcs,
+        split_scale = split_scale, scale_max = scale_max, k_geom = k_geom,
+        spatial_mode = spatial_mode, chunk_size = as.integer(chunk_size),
+        dirs = dirs, verbose = verbose, accelerator = accelerator,
+        workers = count, gpu_scaling = disk_input || gpu_scaling, ...)
+    if (!bpcells_disk || workers == 1L || device == "cpu") return(run(workers))
+    tryCatch(run(workers), error = function(e) {
+        if (!grepl("Gram CUDA .* failed: (out of memory|cuBLAS status 3|cuSOLVER status 2)",
+                   conditionMessage(e))) stop(e)
+        if (verbose) message("Gram sample workers exceeded GPU memory. Retrying with one worker.")
+        run(1L)
+    })
+}
+
+.gram_bpcells_on_disk <- function(data) {
+    if (!inherits(data, "IterableMatrix")) return(FALSE)
+    files <- c("MatrixDir", "MatrixH5", "10xMatrixH5", "AnnDataMatrixH5")
+    all(vapply(BPCells::all_matrix_inputs(data), inherits, logical(1), files))
 }
 
 .gram_source <- function(data, coordinates, group) {
@@ -171,12 +188,8 @@
     locs <- as.matrix(source$coordinates(i))
     if (nrow(locs) != cells || any(!is.finite(locs)))
         stop("invalid coordinates in sample ", i)
-    if (spatial_mode == "kNN_median" && !length(list(...))) {
-        knn <- dbscan::kNN(locs, k = k_geom)
-        slots <- banksy_gram_median_weights(knn$id, knn$dist)
-        return(new("dgCMatrix", i = slots$i, p = slots$p, x = slots$x,
-                   Dim = rep.int(as.integer(cells), 2L)))
-    }
+    if (spatial_mode == "kNN_median" && !length(list(...)))
+        return(.medianWeightMatrix(locs, k_geom))
     knn <- computeNeighbors(locs, spatial_mode = spatial_mode, k_geom = k_geom,
                             compute_phi = FALSE, ...)
     .buildWeightMatrix(knn[knn[["to"]] > 0L, ], cells)
@@ -185,15 +198,20 @@
 # A worker keeps its only sample until projection.
 .gram_worker_cache <- new.env(parent = emptyenv())
 
-.gram_collect <- function(samples, source, graph_files, split_scale, scale_max,
+.gram_set_worker_source <- function(source) {
+    .gram_worker_cache$source <- source
+    NULL
+}
+
+.gram_collect <- function(samples, source = cache$source, graph_files, split_scale, scale_max,
                           k_geom, spatial_mode, chunk_size, accelerator,
                           cache = .gram_worker_cache,
-                          global = NULL, verbose = FALSE, disk_input = FALSE, ...) {
+                          global = NULL, verbose = FALSE, gpu_scaling = FALSE, ...) {
     timer <- .gram_timer()
     timed <- timer$timed
     if (is.character(accelerator)) accelerator <- .gram_cuda_symbol()
     clipped <- is.finite(scale_max)
-    cuda_scaling <- if (disk_input && clipped && split_scale) .gram_cuda_scaling(accelerator)
+    cuda_scaling <- if (gpu_scaling && clipped && split_scale) .gram_cuda_scaling(accelerator)
     keep_sample <- length(samples) == 1L
     group_scales <- vector("list", length(samples))
     total <- NULL
@@ -247,7 +265,7 @@
 
 .gram_run <- function(source, lambda, npcs, split_scale, scale_max, k_geom,
                       spatial_mode, chunk_size, dirs, verbose, accelerator,
-                      workers, ..., disk_input = FALSE) {
+                      workers, ..., gpu_scaling = FALSE) {
     genes <- source$genes
     n_cells <- sum(source$counts)
     samples <- seq_along(source$counts)
@@ -261,20 +279,21 @@
     if (workers > 1L) {
         cluster <- .gram_cluster(workers)
         on.exit(parallel::stopCluster(cluster), add = TRUE)
+        parallel::clusterCall(cluster, .gram_set_worker_source, source)
         batches <- split(samples, rep_len(seq_len(workers), length(samples)))
         if (!is.null(accelerator)) accelerator <- "cuda"
     }
     apply_batches <- function(fun, ...) {
-        if (is.null(cluster)) lapply(batches, fun, cache = cache, ...)
+        if (is.null(cluster)) lapply(batches, fun, source = source, cache = cache, ...)
         # Each batch returns to the same process for every pass.
         else parallel::clusterApply(cluster, batches, fun, ...)
     }
     add <- function(x, y) Map(`+`, x, y)
     collect <- function(global = NULL) apply_batches(.gram_collect,
-        source = source, graph_files = graph_files, split_scale = split_scale,
+        graph_files = graph_files, split_scale = split_scale,
         scale_max = scale_max, k_geom = k_geom, spatial_mode = spatial_mode,
         chunk_size = chunk_size, accelerator = accelerator, global = global,
-        verbose = verbose && workers == 1L, disk_input = disk_input, ...)
+        verbose = verbose && workers == 1L, gpu_scaling = gpu_scaling, ...)
     if (verbose && workers > 1L)
         message("Accumulating covariance with ", workers, " sample workers")
     parts <- collect()
@@ -306,7 +325,7 @@
         .gram_eigen(total, lam, npcs, n_cells, features, eigen_accelerator)))
     names(fits) <- sprintf("PCA_M0_lam%s", lambda)
     rm(total)
-    if (is.null(dirs$output)) {
+    if (is.null(dirs$output) && is.null(cluster)) {
         projector <- .gram_cuda_projector(accelerator, scale_max)
         assemble <- length(samples) > 1L
         if (assemble)
@@ -335,18 +354,25 @@
         if (unnamed)
             for (j in seq_along(fits)) rownames(fits[[j]]$embeddings) <- NULL
     } else {
+        output <- if (is.null(dirs$output)) dirs$graphs else dirs$output
         for (j in seq_along(fits)) {
-            dir.create(file.path(dirs$output, names(fits)[j]))
+            dir.create(file.path(output, names(fits)[j]))
             fits[[j]]$score_files <- file.path(names(fits)[j], paste0("sample-", samples, ".rds"))
         }
         if (verbose && workers > 1L)
             message("Projecting scores with ", workers, " sample workers")
-        projected <- apply_batches(.gram_write_scores, source = source,
+        projected <- apply_batches(.gram_write_scores,
             graph_files = graph_files, fits = fits, lambda = lambda,
             chunk_size = chunk_size, scale_max = scale_max,
-            group_scales = group_scales, global = global, output = dirs$output,
+            group_scales = group_scales, global = global, output = output,
             verbose = verbose && workers == 1L, accelerator = accelerator)
         stage <- stage + Reduce(`+`, projected)
+        if (is.null(dirs$output)) {
+            for (j in seq_along(fits)) {
+                fits[[j]]$embeddings <- .gram_read_scores(output, fits[[j]], n_cells, npcs)
+                fits[[j]]$score_files <- NULL
+            }
+        }
     }
 
     result <- list(fits = fits, cells = n_cells, sample_sizes = source$counts,
@@ -371,7 +397,21 @@
          w = timed("graph_io", readRDS(graph_files[i])))
 }
 
-.gram_write_scores <- function(samples, source, graph_files, fits, lambda,
+.gram_read_scores <- function(output, fit, n_cells, npcs) {
+    embeddings <- matrix(0, n_cells, npcs)
+    cells <- rep(NA_character_, n_cells)
+    named <- TRUE
+    for (file in fit$score_files) {
+        sample <- readRDS(file.path(output, file))
+        embeddings[sample$cell_index, ] <- sample$scores
+        if (is.null(rownames(sample$scores))) named <- FALSE
+        else cells[sample$cell_index] <- rownames(sample$scores)
+    }
+    dimnames(embeddings) <- list(if (named) cells, colnames(fit$loadings))
+    embeddings
+}
+
+.gram_write_scores <- function(samples, source = cache$source, graph_files, fits, lambda,
                                chunk_size, scale_max, group_scales, global,
                                output, verbose, accelerator = NULL,
                                cache = .gram_worker_cache) {
