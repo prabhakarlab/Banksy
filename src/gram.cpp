@@ -42,10 +42,21 @@ static void clip_gram_column(double* x, const double* mu, const double* sd,
 }
 
 // [[Rcpp::export]]
+NumericVector banksy_gram_core_sums(IntegerVector rows, NumericVector values,
+                                   int entries, int genes) {
+    NumericVector result(genes);
+    const int* index = rows.begin();
+    const double* x = values.begin();
+    double* sums = result.begin();
+    for (int i = 0; i < entries; ++i) sums[index[i]] += x[i];
+    return result;
+}
+
+// [[Rcpp::export]]
 List banksy_gram_moments(IntegerVector xi, IntegerVector xp, NumericVector xx,
                          IntegerVector wi, IntegerVector wp, NumericVector wx,
                          int genes) {
-    const int cells = xp.size() - 1;
+    const int cells = wp.size() - 1;
     const GramSample sample{xi.begin(), xp.begin(), xx.begin(),
                             wi.begin(), wp.begin(), wx.begin(), genes};
     const bool parallel = (long long)genes * cells >= omp_min_work();
@@ -139,15 +150,23 @@ List banksy_gram_accumulate(IntegerVector xi, IntegerVector xp, NumericVector xx
                             IntegerVector wi, IntegerVector wp, NumericVector wx,
                             int genes, int chunk_size, NumericVector x_mu,
                             NumericVector x_sd, NumericVector h_mu,
-                            NumericVector h_sd, double cap) {
-    const int cells = xp.size() - 1;
+                            NumericVector h_sd, double cap,
+                            Nullable<List> blocks = R_NilValue,
+                            Nullable<NumericVector> density = R_NilValue) {
+    const int cells = wp.size() - 1;
     const int width = std::min(cells, chunk_size);
     const bool clip = std::isfinite(cap);
-    const bool sparse = !clip && xx.size() <= 0.04 * genes * cells;
+    const double fill = density.isNotNull() ? as<double>(density.get()) :
+        xp[cells] / (double(genes) * cells);
+    const bool sparse = !clip && fill <= 0.04;
     const size_t block_size = size_t(genes) * width;
     std::vector<double> x_block(sparse ? 0 : block_size), h_block(block_size);
-    NumericMatrix own(genes, genes), cross(genes, genes), nbr(genes, genes);
-    NumericVector h_sum(genes);
+    const bool reuse = blocks.isNotNull();
+    List output = reuse ? List(blocks.get()) : List::create(
+        _["own"] = NumericMatrix(genes, genes), _["cross"] = NumericMatrix(genes, genes),
+        _["nbr"] = NumericMatrix(genes, genes), _["h_sum"] = NumericVector(genes));
+    NumericMatrix own = output["own"], cross = output["cross"], nbr = output["nbr"];
+    NumericVector h_sum = output["h_sum"];
     const GramSample sample{xi.begin(), xp.begin(), xx.begin(),
                             wi.begin(), wp.begin(), wx.begin(), genes};
     const double* mx = x_mu.begin();
@@ -192,21 +211,22 @@ List banksy_gram_accumulate(IntegerVector xi, IntegerVector xp, NumericVector xx
         } else {
             F77_CALL(dsyrk)("L", "N", &genes, &count, &one, x_block.data(), &genes,
                             &one, own.begin(), &genes FCONE FCONE);
-            F77_CALL(dgemm)("N", "T", &genes, &genes, &count, &one, x_block.data(), &genes,
-                            h_block.data(), &genes, &one, cross.begin(), &genes FCONE FCONE);
+            const double* a = reuse ? h_block.data() : x_block.data();
+            const double* b = reuse ? x_block.data() : h_block.data();
+            F77_CALL(dgemm)("N", "T", &genes, &genes, &count, &one, a, &genes,
+                            b, &genes, &one, cross.begin(), &genes FCONE FCONE);
         }
         F77_CALL(dsyrk)("L", "N", &genes, &count, &one, h_block.data(), &genes,
                         &one, nbr.begin(), &genes FCONE FCONE);
     }
-    if (sparse)
+    if (sparse && !reuse)
         for (int col = 0; col < genes; ++col)
             for (int row = 0; row < col; ++row)
                 std::swap(cross(row, col), cross(col, row));
     for (int thread = 0; thread < threads; ++thread)
         for (int row = 0; row < genes; ++row)
             h_sum[row] += partial[size_t(genes) * thread + row];
-    return List::create(_["own"] = own, _["cross"] = cross, _["nbr"] = nbr,
-                        _["h_sum"] = h_sum);
+    return output;
 }
 
 // [[Rcpp::export]]
@@ -266,7 +286,7 @@ NumericMatrix banksy_gram_project_clipped(IntegerVector xi, IntegerVector xp, Nu
                                          NumericVector h_mu, NumericVector h_sd, double cap) {
     const int genes = own.nrow();
     const int pcs = own.ncol();
-    const int cells = xp.size() - 1;
+    const int cells = wp.size() - 1;
     const int width = std::min(cells, chunk);
     const GramSample sample{xi.begin(), xp.begin(), xx.begin(),
                             wi.begin(), wp.begin(), wx.begin(), genes};
@@ -305,9 +325,10 @@ NumericMatrix banksy_gram_project(IntegerVector xi, IntegerVector xp, NumericVec
                                  IntegerVector wi, IntegerVector wp, NumericVector wx,
                                  NumericMatrix own, NumericMatrix nbr, NumericVector offset) {
     const int pcs = own.nrow();
-    const int cells = xp.size() - 1;
+    const int cells = wp.size() - 1;
     NumericMatrix scores(pcs, cells);
-    std::vector<double> projected(size_t(pcs) * cells);
+    const int read_cells = xp.size() - 1;
+    std::vector<double> projected(size_t(pcs) * read_cells);
     const int* x_rows = xi.begin();
     const int* x_cols = xp.begin();
     const double* x_vals = xx.begin();
@@ -319,19 +340,19 @@ NumericMatrix banksy_gram_project(IntegerVector xi, IntegerVector xp, NumericVec
     const double* center = offset.begin();
     double* result = scores.begin();
 
-    #pragma omp parallel if ((long long)cells * pcs >= omp_min_work())
+    #pragma omp parallel if ((long long)read_cells * pcs >= omp_min_work())
     {
         #pragma omp for schedule(dynamic, 64)
-        for (int cell = 0; cell < cells; ++cell) {
-            double* a = result + size_t(pcs) * cell;
+        for (int cell = 0; cell < read_cells; ++cell) {
+            double* a = cell < cells ? result + size_t(pcs) * cell : nullptr;
             double* b = projected.data() + size_t(pcs) * cell;
             for (int entry = x_cols[cell]; entry < x_cols[cell + 1]; ++entry) {
                 const size_t row = size_t(pcs) * x_rows[entry];
                 const double value = x_vals[entry];
-                for (int j = 0; j < pcs; ++j) {
-                    a[j] += value * u[row + j];
-                    b[j] += value * v[row + j];
+                if (a) {
+                    for (int j = 0; j < pcs; ++j) a[j] += value * u[row + j];
                 }
+                for (int j = 0; j < pcs; ++j) b[j] += value * v[row + j];
             }
         }
         #pragma omp for schedule(static)
@@ -422,4 +443,13 @@ List banksy_gram_median_weights(IntegerMatrix neighbors, NumericMatrix distances
     }
     cols[cells] = edges;
     return List::create(_["i"] = i, _["p"] = p, _["x"] = x);
+}
+
+// [[Rcpp::export]]
+void banksy_gram_transpose(NumericMatrix block) {
+    const int n = block.nrow();
+    #pragma omp parallel for schedule(static, 16) if ((long long)n * n >= omp_min_work())
+    for (int col = 0; col < n; ++col)
+        for (int row = 0; row < col; ++row)
+            std::swap(block(row, col), block(col, row));
 }

@@ -63,12 +63,16 @@ public:
     cusolverDnHandle_t handle;
 };
 
+int sparse_entries(SEXP offsets) {
+    return INTEGER(offsets)[XLENGTH(offsets) - 1];
+}
+
 struct SparseSample {
     SparseSample(SEXP x_indices, SEXP x_offsets, SEXP x_values,
                  SEXP w_indices, SEXP w_offsets, SEXP w_values)
-        : xi(XLENGTH(x_indices)), xp(XLENGTH(x_offsets)),
-          wi(XLENGTH(w_indices)), wp(XLENGTH(w_offsets)),
-          xx(XLENGTH(x_values)), wx(XLENGTH(w_values)) {
+        : xi(sparse_entries(x_offsets)), xp(XLENGTH(x_offsets)),
+          wi(sparse_entries(w_offsets)), wp(XLENGTH(w_offsets)),
+          xx(sparse_entries(x_offsets)), wx(sparse_entries(w_offsets)) {
         xi.upload(INTEGER(x_indices));
         xp.upload(INTEGER(x_offsets));
         xx.upload(REAL(x_values));
@@ -224,58 +228,93 @@ void delete_sample(SEXP pointer) {
     R_ClearExternalPtr(pointer);
 }
 
+struct GramAccumulator {
+    GramAccumulator(int genes, int width, double cap, SEXP mx, SEXP sx, SEXP mh, SEXP sh)
+        : genes(genes), width(width), cap(cap), clip(std::isfinite(cap)),
+          x(size_t(genes) * width), h(size_t(genes) * width),
+          own(size_t(genes) * genes), cross(size_t(genes) * genes), nbr(size_t(genes) * genes),
+          h_sum(genes), ones(clip ? 0 : width),
+          d_mx(clip ? genes : 0), d_sx(clip ? genes : 0),
+          d_mh(clip ? genes : 0), d_sh(clip ? genes : 0) {
+        own.zero();
+        cross.zero();
+        nbr.zero();
+        h_sum.zero();
+        if (clip) {
+            d_mx.upload(REAL(mx));
+            d_sx.upload(REAL(sx));
+            d_mh.upload(REAL(mh));
+            d_sh.upload(REAL(sh));
+        } else {
+            std::vector<double> unit(width, 1.0);
+            ones.upload(unit.data());
+        }
+    }
+
+    void add(const SparseSample& sample, int cells) {
+        const double one = 1.0;
+        for (int first = 0; first < cells; first += width) {
+            const int count = std::min(width, cells - first);
+            if (clip)
+                form_blocks<true><<<count, 32>>>(sample.xi.ptr, sample.xp.ptr, sample.xx.ptr,
+                    sample.wi.ptr, sample.wp.ptr, sample.wx.ptr, genes, first, d_mx.ptr, d_sx.ptr,
+                    d_mh.ptr, d_sh.ptr, cap, x.ptr, h.ptr);
+            else
+                form_blocks<false><<<count, 32>>>(sample.xi.ptr, sample.xp.ptr, sample.xx.ptr,
+                    sample.wi.ptr, sample.wp.ptr, sample.wx.ptr, genes, first, nullptr, nullptr,
+                    nullptr, nullptr, cap, x.ptr, h.ptr);
+            check(cudaGetLastError());
+            check(cublasDsyrk(blas.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                genes, count, &one, x.ptr, genes, &one, own.ptr, genes));
+            check(cublasDgemm(blas.handle, CUBLAS_OP_N, CUBLAS_OP_T, genes, genes,
+                count, &one, x.ptr, genes, h.ptr, genes, &one, cross.ptr, genes));
+            check(cublasDsyrk(blas.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                genes, count, &one, h.ptr, genes, &one, nbr.ptr, genes));
+            if (!clip)
+                check(cublasDgemv(blas.handle, CUBLAS_OP_N, genes, count,
+                    &one, h.ptr, genes, ones.ptr, 1, &one, h_sum.ptr, 1));
+        }
+    }
+
+    void download(SEXP out) const {
+        own.download(REAL(VECTOR_ELT(out, 0)));
+        cross.download(REAL(VECTOR_ELT(out, 1)));
+        nbr.download(REAL(VECTOR_ELT(out, 2)));
+        h_sum.download(REAL(VECTOR_ELT(out, 3)));
+    }
+
+    void finish_tile() {
+        if (tile) {
+            check(cudaStreamSynchronize(nullptr));
+            tile.reset();
+        }
+    }
+
+    void add_tile(SEXP xi, SEXP xp, SEXP xx, SEXP wi, SEXP wp, SEXP wx) {
+        // Let the CPU prepare the next tile while this tile runs on the GPU.
+        finish_tile();
+        tile = std::make_unique<SparseSample>(xi, xp, xx, wi, wp, wx);
+        add(*tile, Rf_length(wp) - 1);
+    }
+
+    const int genes, width;
+    const double cap;
+    const bool clip;
+    Buffer<double> x, h, own, cross, nbr, h_sum, ones, d_mx, d_sx, d_mh, d_sh;
+    Blas blas;
+    std::unique_ptr<SparseSample> tile;
+};
+
+void delete_accumulator(SEXP pointer) {
+    delete static_cast<GramAccumulator*>(R_ExternalPtrAddr(pointer));
+    R_ClearExternalPtr(pointer);
+}
+
 void accumulate(const SparseSample& sample, int cells, int genes, int chunk,
                 SEXP mx, SEXP sx, SEXP mh, SEXP sh, double cap, SEXP out) {
-    const int width = std::min(cells, chunk);
-    const bool clip = std::isfinite(cap);
-
-    const size_t block = size_t(genes) * width;
-    const size_t square = size_t(genes) * genes;
-    Buffer<double> x(block), h(block), own(square), cross(square), nbr(square);
-    Buffer<double> d_mx(clip ? genes : 0), d_sx(clip ? genes : 0);
-    Buffer<double> d_mh(clip ? genes : 0), d_sh(clip ? genes : 0);
-    Buffer<double> h_sum(genes), ones(clip ? 0 : width);
-    own.zero();
-    cross.zero();
-    nbr.zero();
-    h_sum.zero();
-    if (clip) {
-        d_mx.upload(REAL(mx));
-        d_sx.upload(REAL(sx));
-        d_mh.upload(REAL(mh));
-        d_sh.upload(REAL(sh));
-    } else {
-        std::vector<double> unit(width, 1.0);
-        ones.upload(unit.data());
-    }
-
-    const double one = 1.0;
-    Blas blas;
-    for (int first = 0; first < cells; first += width) {
-        const int count = std::min(width, cells - first);
-        if (clip)
-            form_blocks<true><<<count, 32>>>(sample.xi.ptr, sample.xp.ptr, sample.xx.ptr,
-                sample.wi.ptr, sample.wp.ptr, sample.wx.ptr, genes, first, d_mx.ptr, d_sx.ptr,
-                d_mh.ptr, d_sh.ptr, cap, x.ptr, h.ptr);
-        else
-            form_blocks<false><<<count, 32>>>(sample.xi.ptr, sample.xp.ptr, sample.xx.ptr,
-                sample.wi.ptr, sample.wp.ptr, sample.wx.ptr, genes, first, nullptr, nullptr,
-                nullptr, nullptr, cap, x.ptr, h.ptr);
-        check(cudaGetLastError());
-        check(cublasDsyrk(blas.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-            genes, count, &one, x.ptr, genes, &one, own.ptr, genes));
-        check(cublasDgemm(blas.handle, CUBLAS_OP_N, CUBLAS_OP_T, genes, genes,
-            count, &one, x.ptr, genes, h.ptr, genes, &one, cross.ptr, genes));
-        check(cublasDsyrk(blas.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-            genes, count, &one, h.ptr, genes, &one, nbr.ptr, genes));
-        if (!clip)
-            check(cublasDgemv(blas.handle, CUBLAS_OP_N, genes, count,
-                &one, h.ptr, genes, ones.ptr, 1, &one, h_sum.ptr, 1));
-    }
-    own.download(REAL(VECTOR_ELT(out, 0)));
-    cross.download(REAL(VECTOR_ELT(out, 1)));
-    nbr.download(REAL(VECTOR_ELT(out, 2)));
-    h_sum.download(REAL(VECTOR_ELT(out, 3)));
+    GramAccumulator accumulator(genes, std::min(cells, chunk), cap, mx, sx, mh, sh);
+    accumulator.add(sample, cells);
+    accumulator.download(out);
 }
 
 void project_clipped(SEXP xi, SEXP xp, SEXP xx, SEXP wi, SEXP wp, SEXP wx,
@@ -283,7 +322,7 @@ void project_clipped(SEXP xi, SEXP xp, SEXP xx, SEXP wi, SEXP wp, SEXP wx,
                      SEXP sh, double cap, SEXP out) {
     const int genes = Rf_nrows(u);
     const int pcs = Rf_ncols(u);
-    const int cells = Rf_length(xp) - 1;
+    const int cells = Rf_length(wp) - 1;
     const int width = std::min(cells, chunk);
     const SparseSample sample(xi, xp, xx, wi, wp, wx);
     const size_t block = size_t(genes) * width;
@@ -347,7 +386,7 @@ extern "C" SEXP banksy_gram_cuda(SEXP xi, SEXP xp, SEXP xx, SEXP wi, SEXP wp,
     char msg[256];
     try {
         const SparseSample sample(xi, xp, xx, wi, wp, wx);
-        accumulate(sample, Rf_length(xp) - 1, Rf_asInteger(genes), Rf_asInteger(chunk),
+        accumulate(sample, Rf_length(wp) - 1, Rf_asInteger(genes), Rf_asInteger(chunk),
                    mx, sx, mh, sh, Rf_asReal(cap), out);
         return R_NilValue;
     } catch (const std::exception& err) {
@@ -390,7 +429,7 @@ extern "C" SEXP banksy_gram_cuda_scale_sample(SEXP xi, SEXP xp, SEXP xx, SEXP wi
     char msg[256];
     try {
         auto sample = std::make_unique<SparseSample>(xi, xp, xx, wi, wp, wx);
-        moments(*sample, Rf_length(xp) - 1, Rf_asInteger(genes), Rf_asInteger(chunk), out);
+        moments(*sample, Rf_length(wp) - 1, Rf_asInteger(genes), Rf_asInteger(chunk), out);
         R_SetExternalPtrAddr(pointer, sample.release());
         R_RegisterCFinalizerEx(pointer, delete_sample, FALSE);
         UNPROTECT(1);
@@ -421,5 +460,59 @@ extern "C" SEXP banksy_gram_cuda_accumulate_sample(SEXP pointer, SEXP cells, SEX
         std::snprintf(msg, sizeof(msg), "%s", err.what());
     }
     Rf_error("Gram CUDA accumulation failed: %s", msg);
+    return R_NilValue;
+}
+
+extern "C" SEXP banksy_gram_cuda_begin(SEXP genes, SEXP chunk, SEXP mx, SEXP sx,
+    SEXP mh, SEXP sh, SEXP cap) {
+    SEXP pointer = PROTECT(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
+    char msg[256];
+    try {
+        auto accumulator = std::make_unique<GramAccumulator>(
+            Rf_asInteger(genes), Rf_asInteger(chunk), Rf_asReal(cap), mx, sx, mh, sh);
+        R_SetExternalPtrAddr(pointer, accumulator.release());
+        R_RegisterCFinalizerEx(pointer, delete_accumulator, FALSE);
+        UNPROTECT(1);
+        return pointer;
+    } catch (const std::exception& err) {
+        std::snprintf(msg, sizeof(msg), "%s", err.what());
+    }
+    UNPROTECT(1);
+    Rf_error("Gram CUDA accumulator setup failed: %s", msg);
+    return R_NilValue;
+}
+
+extern "C" SEXP banksy_gram_cuda_add(SEXP pointer, SEXP xi, SEXP xp, SEXP xx,
+    SEXP wi, SEXP wp, SEXP wx) {
+    char msg[256];
+    try {
+        auto* accumulator = static_cast<GramAccumulator*>(R_ExternalPtrAddr(pointer));
+        if (!accumulator) throw std::runtime_error("missing accumulator");
+        accumulator->add_tile(xi, xp, xx, wi, wp, wx);
+        return R_NilValue;
+    } catch (const std::exception& err) {
+        std::snprintf(msg, sizeof(msg), "%s", err.what());
+    }
+    Rf_error("Gram CUDA accumulator update failed: %s", msg);
+    return R_NilValue;
+}
+
+extern "C" SEXP banksy_gram_cuda_end(SEXP pointer, SEXP out) {
+    char msg[256];
+    try {
+        auto* accumulator = static_cast<GramAccumulator*>(R_ExternalPtrAddr(pointer));
+        if (!accumulator) throw std::runtime_error("missing accumulator");
+        accumulator->finish_tile();
+        accumulator->download(out);
+        return R_NilValue;
+    } catch (const std::exception& err) {
+        std::snprintf(msg, sizeof(msg), "%s", err.what());
+    }
+    Rf_error("Gram CUDA accumulator download failed: %s", msg);
+    return R_NilValue;
+}
+
+extern "C" SEXP banksy_gram_cuda_free(SEXP pointer) {
+    delete_accumulator(pointer);
     return R_NilValue;
 }

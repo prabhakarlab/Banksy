@@ -134,15 +134,16 @@ BEGIN_RCPP
 END_RCPP
 }
 // lanczos_set_col
-void lanczos_set_col(NumericVector Q, int j, NumericVector v, int n);
-RcppExport SEXP _Banksy_lanczos_set_col(SEXP QSEXP, SEXP jSEXP, SEXP vSEXP, SEXP nSEXP) {
+void lanczos_set_col(NumericVector Q, int j, NumericVector v, int n, double norm);
+RcppExport SEXP _Banksy_lanczos_set_col(SEXP QSEXP, SEXP jSEXP, SEXP vSEXP, SEXP nSEXP, SEXP normSEXP) {
 BEGIN_RCPP
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< NumericVector >::type Q(QSEXP);
     Rcpp::traits::input_parameter< int >::type j(jSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type v(vSEXP);
     Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    lanczos_set_col(Q, j, v, n);
+    Rcpp::traits::input_parameter< double >::type norm(normSEXP);
+    lanczos_set_col(Q, j, v, n, norm);
     return R_NilValue;
 END_RCPP
 }
@@ -160,8 +161,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // lanczos_reorth
-NumericVector lanczos_reorth(NumericVector Q, int ncols, NumericVector v, int n);
-RcppExport SEXP _Banksy_lanczos_reorth(SEXP QSEXP, SEXP ncolsSEXP, SEXP vSEXP, SEXP nSEXP) {
+NumericVector lanczos_reorth(NumericVector Q, int ncols, NumericVector v, int n, double projection);
+RcppExport SEXP _Banksy_lanczos_reorth(SEXP QSEXP, SEXP ncolsSEXP, SEXP vSEXP, SEXP nSEXP, SEXP projectionSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -169,7 +170,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type ncols(ncolsSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type v(vSEXP);
     Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    rcpp_result_gen = Rcpp::wrap(lanczos_reorth(Q, ncols, v, n));
+    Rcpp::traits::input_parameter< double >::type projection(projectionSEXP);
+    rcpp_result_gen = Rcpp::wrap(lanczos_reorth(Q, ncols, v, n, projection));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -185,17 +187,31 @@ BEGIN_RCPP
 END_RCPP
 }
 // lanczos_extract
-NumericMatrix lanczos_extract(NumericVector Q, NumericMatrix vectors, int n, int work, int npcs);
-RcppExport SEXP _Banksy_lanczos_extract(SEXP QSEXP, SEXP vectorsSEXP, SEXP nSEXP, SEXP workSEXP, SEXP npcsSEXP) {
+NumericMatrix lanczos_extract(NumericVector Q, NumericMatrix vectors, int n, bool inplace, Nullable<NumericVector> scale);
+RcppExport SEXP _Banksy_lanczos_extract(SEXP QSEXP, SEXP vectorsSEXP, SEXP nSEXP, SEXP inplaceSEXP, SEXP scaleSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< NumericVector >::type Q(QSEXP);
     Rcpp::traits::input_parameter< NumericMatrix >::type vectors(vectorsSEXP);
     Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    Rcpp::traits::input_parameter< int >::type work(workSEXP);
-    Rcpp::traits::input_parameter< int >::type npcs(npcsSEXP);
-    rcpp_result_gen = Rcpp::wrap(lanczos_extract(Q, vectors, n, work, npcs));
+    Rcpp::traits::input_parameter< bool >::type inplace(inplaceSEXP);
+    Rcpp::traits::input_parameter< Nullable<NumericVector> >::type scale(scaleSEXP);
+    rcpp_result_gen = Rcpp::wrap(lanczos_extract(Q, vectors, n, inplace, scale));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_gram_core_sums
+NumericVector banksy_gram_core_sums(IntegerVector rows, NumericVector values, int entries, int genes);
+RcppExport SEXP _Banksy_banksy_gram_core_sums(SEXP rowsSEXP, SEXP valuesSEXP, SEXP entriesSEXP, SEXP genesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type rows(rowsSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type values(valuesSEXP);
+    Rcpp::traits::input_parameter< int >::type entries(entriesSEXP);
+    Rcpp::traits::input_parameter< int >::type genes(genesSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_core_sums(rows, values, entries, genes));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -217,8 +233,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // banksy_gram_accumulate
-List banksy_gram_accumulate(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, int genes, int chunk_size, NumericVector x_mu, NumericVector x_sd, NumericVector h_mu, NumericVector h_sd, double cap);
-RcppExport SEXP _Banksy_banksy_gram_accumulate(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP genesSEXP, SEXP chunk_sizeSEXP, SEXP x_muSEXP, SEXP x_sdSEXP, SEXP h_muSEXP, SEXP h_sdSEXP, SEXP capSEXP) {
+List banksy_gram_accumulate(IntegerVector xi, IntegerVector xp, NumericVector xx, IntegerVector wi, IntegerVector wp, NumericVector wx, int genes, int chunk_size, NumericVector x_mu, NumericVector x_sd, NumericVector h_mu, NumericVector h_sd, double cap, Nullable<List> blocks, Nullable<NumericVector> density);
+RcppExport SEXP _Banksy_banksy_gram_accumulate(SEXP xiSEXP, SEXP xpSEXP, SEXP xxSEXP, SEXP wiSEXP, SEXP wpSEXP, SEXP wxSEXP, SEXP genesSEXP, SEXP chunk_sizeSEXP, SEXP x_muSEXP, SEXP x_sdSEXP, SEXP h_muSEXP, SEXP h_sdSEXP, SEXP capSEXP, SEXP blocksSEXP, SEXP densitySEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -235,7 +251,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< NumericVector >::type h_mu(h_muSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type h_sd(h_sdSEXP);
     Rcpp::traits::input_parameter< double >::type cap(capSEXP);
-    rcpp_result_gen = Rcpp::wrap(banksy_gram_accumulate(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap));
+    Rcpp::traits::input_parameter< Nullable<List> >::type blocks(blocksSEXP);
+    Rcpp::traits::input_parameter< Nullable<NumericVector> >::type density(densitySEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_gram_accumulate(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap, blocks, density));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -338,6 +356,120 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// banksy_gram_transpose
+void banksy_gram_transpose(NumericMatrix block);
+RcppExport SEXP _Banksy_banksy_gram_transpose(SEXP blockSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type block(blockSEXP);
+    banksy_gram_transpose(block);
+    return R_NilValue;
+END_RCPP
+}
+// banksy_tile_plan
+List banksy_tile_plan(SEXP coords, int tiles);
+RcppExport SEXP _Banksy_banksy_tile_plan(SEXP coordsSEXP, SEXP tilesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type coords(coordsSEXP);
+    Rcpp::traits::input_parameter< int >::type tiles(tilesSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_plan(coords, tiles));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_tile_box
+IntegerVector banksy_tile_box(SEXP coords, List cores, NumericMatrix lower, NumericMatrix upper, NumericVector lo, NumericVector hi);
+RcppExport SEXP _Banksy_banksy_tile_box(SEXP coordsSEXP, SEXP coresSEXP, SEXP lowerSEXP, SEXP upperSEXP, SEXP loSEXP, SEXP hiSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type coords(coordsSEXP);
+    Rcpp::traits::input_parameter< List >::type cores(coresSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type lower(lowerSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type upper(upperSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type lo(loSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type hi(hiSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_box(coords, cores, lower, upper, lo, hi));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_tile_accept
+IntegerVector banksy_tile_accept(List neighbors, IntegerVector self, IntegerVector query, IntegerVector keep, NumericVector margin, double tolerance, IntegerMatrix ids, NumericMatrix distances, LogicalVector ties, bool global, bool direct);
+RcppExport SEXP _Banksy_banksy_tile_accept(SEXP neighborsSEXP, SEXP selfSEXP, SEXP querySEXP, SEXP keepSEXP, SEXP marginSEXP, SEXP toleranceSEXP, SEXP idsSEXP, SEXP distancesSEXP, SEXP tiesSEXP, SEXP globalSEXP, SEXP directSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type neighbors(neighborsSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type self(selfSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type query(querySEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type keep(keepSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type margin(marginSEXP);
+    Rcpp::traits::input_parameter< double >::type tolerance(toleranceSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type ids(idsSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type distances(distancesSEXP);
+    Rcpp::traits::input_parameter< LogicalVector >::type ties(tiesSEXP);
+    Rcpp::traits::input_parameter< bool >::type global(globalSEXP);
+    Rcpp::traits::input_parameter< bool >::type direct(directSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_accept(neighbors, self, query, keep, margin, tolerance, ids, distances, ties, global, direct));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_tile_remap
+IntegerVector banksy_tile_remap(IntegerMatrix neighbors, IntegerVector core);
+RcppExport SEXP _Banksy_banksy_tile_remap(SEXP neighborsSEXP, SEXP coreSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerMatrix >::type neighbors(neighborsSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type core(coreSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_remap(neighbors, core));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_tile_knn
+List banksy_tile_knn(NumericMatrix coords, IntegerVector candidates, IntegerVector query, int k);
+RcppExport SEXP _Banksy_banksy_tile_knn(SEXP coordsSEXP, SEXP candidatesSEXP, SEXP querySEXP, SEXP kSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type coords(coordsSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type candidates(candidatesSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type query(querySEXP);
+    Rcpp::traits::input_parameter< int >::type k(kSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_knn(coords, candidates, query, k));
+    return rcpp_result_gen;
+END_RCPP
+}
+// banksy_tile_scatter_weights
+void banksy_tile_scatter_weights(IntegerVector rows, NumericVector weights, List tile, IntegerVector core, int k);
+RcppExport SEXP _Banksy_banksy_tile_scatter_weights(SEXP rowsSEXP, SEXP weightsSEXP, SEXP tileSEXP, SEXP coreSEXP, SEXP kSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type rows(rowsSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type weights(weightsSEXP);
+    Rcpp::traits::input_parameter< List >::type tile(tileSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type core(coreSEXP);
+    Rcpp::traits::input_parameter< int >::type k(kSEXP);
+    banksy_tile_scatter_weights(rows, weights, tile, core, k);
+    return R_NilValue;
+END_RCPP
+}
+// banksy_tile_subset
+List banksy_tile_subset(IntegerVector i, IntegerVector p, NumericVector x, IntegerVector cells, Nullable<List> buffer);
+RcppExport SEXP _Banksy_banksy_tile_subset(SEXP iSEXP, SEXP pSEXP, SEXP xSEXP, SEXP cellsSEXP, SEXP bufferSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type i(iSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type p(pSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type cells(cellsSEXP);
+    Rcpp::traits::input_parameter< Nullable<List> >::type buffer(bufferSEXP);
+    rcpp_result_gen = Rcpp::wrap(banksy_tile_subset(i, p, x, cells, buffer));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_Banksy_banksy_forward_cpp", (DL_FUNC) &_Banksy_banksy_forward_cpp, 19},
@@ -345,19 +477,28 @@ static const R_CallMethodDef CallEntries[] = {
     {"_Banksy_h0_group_stats_cpp", (DL_FUNC) &_Banksy_h0_group_stats_cpp, 8},
     {"_Banksy_h0_group_excess_cpp", (DL_FUNC) &_Banksy_h0_group_excess_cpp, 13},
     {"_Banksy_own_excess_cpp", (DL_FUNC) &_Banksy_own_excess_cpp, 13},
-    {"_Banksy_lanczos_set_col", (DL_FUNC) &_Banksy_lanczos_set_col, 4},
+    {"_Banksy_lanczos_set_col", (DL_FUNC) &_Banksy_lanczos_set_col, 5},
     {"_Banksy_lanczos_get_col", (DL_FUNC) &_Banksy_lanczos_get_col, 3},
-    {"_Banksy_lanczos_reorth", (DL_FUNC) &_Banksy_lanczos_reorth, 4},
+    {"_Banksy_lanczos_reorth", (DL_FUNC) &_Banksy_lanczos_reorth, 5},
     {"_Banksy_lanczos_norm", (DL_FUNC) &_Banksy_lanczos_norm, 1},
     {"_Banksy_lanczos_extract", (DL_FUNC) &_Banksy_lanczos_extract, 5},
+    {"_Banksy_banksy_gram_core_sums", (DL_FUNC) &_Banksy_banksy_gram_core_sums, 4},
     {"_Banksy_banksy_gram_moments", (DL_FUNC) &_Banksy_banksy_gram_moments, 7},
-    {"_Banksy_banksy_gram_accumulate", (DL_FUNC) &_Banksy_banksy_gram_accumulate, 13},
+    {"_Banksy_banksy_gram_accumulate", (DL_FUNC) &_Banksy_banksy_gram_accumulate, 15},
     {"_Banksy_banksy_gram_standardize", (DL_FUNC) &_Banksy_banksy_gram_standardize, 7},
     {"_Banksy_banksy_gram_matrix", (DL_FUNC) &_Banksy_banksy_gram_matrix, 4},
     {"_Banksy_banksy_gram_project_clipped", (DL_FUNC) &_Banksy_banksy_gram_project_clipped, 14},
     {"_Banksy_banksy_gram_project", (DL_FUNC) &_Banksy_banksy_gram_project, 9},
     {"_Banksy_banksy_gram_eigen", (DL_FUNC) &_Banksy_banksy_gram_eigen, 2},
     {"_Banksy_banksy_gram_median_weights", (DL_FUNC) &_Banksy_banksy_gram_median_weights, 3},
+    {"_Banksy_banksy_gram_transpose", (DL_FUNC) &_Banksy_banksy_gram_transpose, 1},
+    {"_Banksy_banksy_tile_plan", (DL_FUNC) &_Banksy_banksy_tile_plan, 2},
+    {"_Banksy_banksy_tile_box", (DL_FUNC) &_Banksy_banksy_tile_box, 6},
+    {"_Banksy_banksy_tile_accept", (DL_FUNC) &_Banksy_banksy_tile_accept, 11},
+    {"_Banksy_banksy_tile_remap", (DL_FUNC) &_Banksy_banksy_tile_remap, 2},
+    {"_Banksy_banksy_tile_knn", (DL_FUNC) &_Banksy_banksy_tile_knn, 4},
+    {"_Banksy_banksy_tile_scatter_weights", (DL_FUNC) &_Banksy_banksy_tile_scatter_weights, 5},
+    {"_Banksy_banksy_tile_subset", (DL_FUNC) &_Banksy_banksy_tile_subset, 5},
     {NULL, NULL, 0}
 };
 

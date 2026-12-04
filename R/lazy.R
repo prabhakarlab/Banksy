@@ -24,6 +24,8 @@
 
 # Read disk-backed groups in batches to bound the fork results in flight.
 .materialize_groups <- function(data_own, group_idx, num_cores, verbose) {
+    if (length(group_idx) == 1L && identical(group_idx[[1L]], seq_len(ncol(data_own))))
+        return(list(.asDgCMatrix(data_own)))
     one <- function(cid) as(data_own[, cid, drop = FALSE], 'dgCMatrix')
     nc <- if (is.null(num_cores)) 1L else as.integer(num_cores)
     if (is.na(nc) || nc < 1L) nc <- 1L
@@ -218,11 +220,7 @@
         }
     }
     if (pca_backend == "cpp") {
-        # irlba algorithm with C++ Q buffer management.
-        # Ported from irlba::irlba R source. The implicit restart rotates
-        # V via lanczos_extract (C++), avoiding the memory spike from
-        # R's copy-on-modify on V %*% Bsvd$v.
-        # Peak memory = Q (n_cells * work) + extraction buffer (n_cells * k).
+        # Rotate the basis in place at each implicit restart.
         work <- as.integer(min(npcs + 7L, n_cells - 1L))
         maxit <- 1000L
         tol <- 1e-5
@@ -292,19 +290,17 @@
                 F_vec <- as.numeric(.banksy_lazy_mult(
                     banksy_op, matrix(W_mat[, j], ncol = 1), transpose = TRUE))
                 mprod <- mprod + 1L
-                F_vec <- F_vec - S * lanczos_get_col(V_buf, j - 1L, n)
-                F_vec <- lanczos_reorth(V_buf, j, F_vec, n)
+                F_vec <- lanczos_reorth(V_buf, j, F_vec, n, projection = S)
 
                 if (j + 1L <= work) {
                     R <- lanczos_norm(F_vec)
                     if (R < eps23) {
                         F_vec <- .lazy_start_vector(n, j + 1L, seed)
                         F_vec <- lanczos_reorth(V_buf, j, F_vec, n)
-                        lanczos_set_col(V_buf, j,
-                            F_vec / lanczos_norm(F_vec), n)
+                        lanczos_set_col(V_buf, j, F_vec, n, norm = lanczos_norm(F_vec))
                         R <- 0
                     } else {
-                        lanczos_set_col(V_buf, j, F_vec / R, n)
+                        lanczos_set_col(V_buf, j, F_vec, n, norm = R)
                     }
 
                     # Build B
@@ -371,11 +367,7 @@
             }
 
             # -- Implicit restart --
-            V_rot <- lanczos_extract(V_buf, Bsvd$v[, 1:k, drop = FALSE],
-                                     n, Bsz, k)
-            for (i in seq_len(k))
-                lanczos_set_col(V_buf, i - 1L, V_rot[, i], n)
-            rm(V_rot)
+            lanczos_extract(V_buf, Bsvd$v[, 1:k, drop = FALSE], n, inplace = TRUE)
             lanczos_set_col(V_buf, k, F_vec, n)
 
             B <- cbind(diag(Bsvd$d[1:k], nrow = k),
@@ -390,17 +382,15 @@
         if (!converged)
             warning("C++ irlba did not converge; try increasing maxit or work")
 
-        # Final extraction (C++ managed, no spike)
         Bsvd <- svd(B)
-        V <- lanczos_extract(V_buf, Bsvd$v[, 1:npcs, drop = FALSE],
-                             n, nrow(B), npcs)
+        d <- Bsvd$d[1:npcs]
+        V <- lanczos_extract(V_buf, Bsvd$v[, 1:npcs, drop = FALSE], n, scale = d)
         rm(V_buf); gc(verbose = FALSE)
 
         U <- W_mat[, 1:nrow(B), drop = FALSE] %*%
              Bsvd$u[, 1:npcs, drop = FALSE]
         rm(W_mat)
 
-        d <- Bsvd$d[1:npcs]
         rm(Bsvd, B, F_vec)
         pca <- list(u = U, v = V, d = d)
 
@@ -416,13 +406,15 @@
     }
 
     .lazy_assemble(pca$u, pca$v, pca$d, npcs, n_cells,
-                   gene_names, cell_names, sum(banksy_op$lam^2 * banksy_op$sum_squares))
+                   gene_names, cell_names, sum(banksy_op$lam^2 * banksy_op$sum_squares),
+                   scaled = pca_backend == "cpp")
 }
 
 # Singular triplets to embeddings / loadings / stdev
-.lazy_assemble <- function(U, V, d, npcs, n_cells, gene_names, cell_names, sum_squares) {
+.lazy_assemble <- function(U, V, d, npcs, n_cells, gene_names, cell_names, sum_squares,
+                           scaled = FALSE) {
     # Cell embeddings: V * D
-    embeddings <- sweep(V, 2, d, `*`)
+    embeddings <- if (scaled) V else sweep(V, 2, d, `*`)
     rownames(embeddings) <- cell_names
     colnames(embeddings) <- paste0('PC', seq_len(npcs))
 
@@ -465,9 +457,7 @@ banksy_gpu_status <- function(reset = FALSE) {
     if (is.null(A$gcm_slots) || is.null(A$w_slots))
         return(decline('operator slots not materialised'))
 
-    # Decline before touching the host: the .C() call below re-materialises
-    # the operator in host memory, so an oversized dataset OOMs instead of
-    # falling back to CPU. Budget matches banksy_sp_init.
+    # Check the device budget before uploading the operator.
     nnz_x <- sum(vapply(A$gcm_slots$x, length, numeric(1)))
     nnz_w <- sum(vapply(A$w_slots$x, length, numeric(1)))
     ncol_tot <- sum(vapply(A$group_idx, length, numeric(1)))
@@ -479,14 +469,6 @@ banksy_gpu_status <- function(reset = FALSE) {
     if (need > cap)
         return(decline(sprintf('operator needs %.0f GB on device, cap %.0f GB',
                                need / 1024^3, cap / 1024^3)))
-
-    # .C() rejects vectors longer than 2^31-1 and init passes unlist()ed
-    # indices for every group. Binds well below the HBM ceiling.
-    imax <- .Machine$integer.max
-    if (nnz_x > imax || nnz_w > imax || ncol_tot > imax)
-        return(decline(sprintf(
-            'operator has %.2fe9 non-zeros; .C() caps vectors at %.2fe9 (~%.1fM cells)',
-            max(nnz_x, nnz_w) / 1e9, imax / 1e9, imax / 195 / 1e6)))
 
     if (is.null(.banksy_sp$sym)) {
         info <- tryCatch(dyn.load(lib), error = function(e) NULL)
@@ -500,24 +482,37 @@ banksy_gpu_status <- function(reset = FALSE) {
               fwd = 'banksy_sp_forward', adj = 'banksy_sp_adjoint',
               free = 'banksy_sp_free'),
             function(nm) getNativeSymbolInfo(nm, PACKAGE = info))
+        .banksy_sp$sym$init_slots <- tryCatch(
+            getNativeSymbolInfo('banksy_sp_init_slots', PACKAGE = info),
+            error = function(e) NULL)
     }
 
     gs <- A$gcm_slots; ws <- A$w_slots
     ngr <- length(A$group_idx)
-    n_g <- vapply(A$group_idx, length, integer(1))
-    st <- .C(.banksy_sp$sym$init,
-             as.integer(ngr), as.integer(A$n_genes), as.integer(A$n_cells),
-             as.integer(max_k),
-             as.integer(unlist(gs$i, use.names = FALSE)),
-             as.integer(unlist(gs$p, use.names = FALSE)),
-             as.double(unlist(gs$x, use.names = FALSE)),
-             as.integer(unlist(ws$i, use.names = FALSE)),
-             as.integer(unlist(ws$p, use.names = FALSE)),
-             as.double(unlist(ws$x, use.names = FALSE)),
-             as.integer(unlist(A$group_idx, use.names = FALSE)),
-             as.integer(n_g),
-             as.integer(vapply(gs$x, length, integer(1))),
-             as.integer(vapply(ws$x, length, integer(1))))
+    if (!is.null(.banksy_sp$sym$init_slots)) {
+        status <- .Call(.banksy_sp$sym$init_slots, A$n_genes, A$n_cells, max_k,
+                        gs, ws, A$group_idx)
+        if (status != 0L) {
+            .C(.banksy_sp$sym$free)
+            return(decline(sprintf('cuSPARSE upload failed with status %d', status)))
+        }
+    } else {
+        if (max(nnz_x, nnz_w, ncol_tot) > .Machine$integer.max)
+            return(decline('CUDA library uses .C() and cannot upload long vectors'))
+        .C(.banksy_sp$sym$init,
+           as.integer(ngr), as.integer(A$n_genes), as.integer(A$n_cells),
+           as.integer(max_k),
+           as.integer(unlist(gs$i, use.names = FALSE)),
+           as.integer(unlist(gs$p, use.names = FALSE)),
+           as.double(unlist(gs$x, use.names = FALSE)),
+           as.integer(unlist(ws$i, use.names = FALSE)),
+           as.integer(unlist(ws$p, use.names = FALSE)),
+           as.double(unlist(ws$x, use.names = FALSE)),
+           as.integer(unlist(A$group_idx, use.names = FALSE)),
+           vapply(A$group_idx, length, integer(1)),
+           vapply(gs$x, length, integer(1)),
+           vapply(ws$x, length, integer(1)))
+    }
 
     split <- isTRUE(A$split_scale)
     .C(.banksy_sp$sym$scaling, as.integer(split),

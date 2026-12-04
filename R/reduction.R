@@ -82,6 +82,14 @@
 #' @param scale_max Upper cap for z-scores in lazy PCA. The default is \code{Inf}.
 #'   Use \code{10} to match SeuratWrappers.
 #'
+#' @param spatial_tiles Optional number of spatial tiles for one ungrouped
+#'   dataset. Requires lazy M=0 PCA, one \code{k_geom} value, and
+#'   \code{spatial_mode = "kNN_median"}. Both backends preserve neighbors across
+#'   tile boundaries and scale over all cells. The \code{"cpp"} backend tiles
+#'   the neighbor search and assembles one sparse graph for Lanczos.
+#'   The \code{"gram"} backend also processes expression one tile at a time.
+#'   CUDA Gram requires a build of the CUDA library with tile support.
+#'
 #' @importFrom irlba prcomp_irlba irlba
 #' @importFrom SingleCellExperiment reducedDim<-
 #' @importFrom MatrixGenerics rowSds
@@ -128,7 +136,8 @@ runBanksyPCA <- function(se,
                          output_dir = NULL,
                          workers = NULL,
                          device = c("cpu", "cuda"),
-                         scale_max = Inf) {
+                         scale_max = Inf,
+                         spatial_tiles = NULL) {
 
     device <- match.arg(device)
     if (!lazy && device == "cuda") stop("CUDA requires lazy = TRUE")
@@ -141,6 +150,9 @@ runBanksyPCA <- function(se,
         if (is.null(output_dir) && !is.null(workers) && !isTRUE(workers == 1L))
             stop("multiple workers require samples or a Gram output directory")
     }
+
+    if (!is.null(spatial_tiles) && (!lazy || !is.null(samples)))
+        stop("spatial_tiles requires lazy PCA with an Experiment object")
 
     if (lazy) {
         # Lazy path: compute kNN + PCA without materializing BANKSY matrix
@@ -183,6 +195,12 @@ runBanksyPCA <- function(se,
 
         locs <- getLocs(se, coord_names)
         do_split_scale <- !is.null(group) && split_scale
+        if (!is.null(spatial_tiles)) {
+            .checkSpatialTiles(spatial_tiles, ncol(data_own), group, spatial_mode, k_geom)
+            if (!pca_backend %in% c("cpp", "gram") ||
+                (pca_backend == "cpp" && ...length() != 0L))
+                stop("spatial_tiles requires the cpp or gram backend and default neighbor arguments")
+        }
 
         if (pca_backend == "gram") {
             groups <- if (is.null(group)) NULL else colData(se)[, group]
@@ -190,7 +208,7 @@ runBanksyPCA <- function(se,
                 lambda = lambda, npcs = npcs, split_scale = do_split_scale,
                 k_geom = k_geom, spatial_mode = spatial_mode, verbose = verbose,
                 device = device, scale_max = scale_max,
-                output_dir = output_dir, workers = workers, ...)
+                output_dir = output_dir, workers = workers, spatial_tiles = spatial_tiles, ...)
             if (is.null(output_dir)) {
                 for (name in names(gram$fits)) {
                     fit <- gram$fits[[name]]
@@ -218,7 +236,10 @@ runBanksyPCA <- function(se,
         }
 
         # Compute kNN once (shared across lambda values)
-        if (!is.null(group)) {
+        if (!is.null(spatial_tiles)) {
+            group_idx <- list(seq_len(ncol(data_own)))
+            group_knn <- list(list(.banksy_tiled_weights(locs, spatial_tiles, k_geom)))
+        } else if (!is.null(group)) {
             groups_vec <- colData(se)[, group]
             ugroups <- unique(groups_vec)
             group_idx <- if (anyNA(groups_vec)) {

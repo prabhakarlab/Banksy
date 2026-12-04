@@ -6,6 +6,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -606,23 +607,36 @@ List own_excess_cpp(
 }
 
 // ── Lanczos Q buffer management ─────────────────────────────────────────────
-// Q is a flat NumericVector (n * work), column-major. Managed in C++ to avoid
-// R's copy-on-modify. Peak memory = Q + one column. No spike at extraction.
+// Q is a flat column-major buffer.
 
 // [[Rcpp::export]]
-void lanczos_set_col(NumericVector Q, int j, NumericVector v, int n) {
-    std::memcpy(&Q[j * (long long)n], v.begin(), n * sizeof(double));
+void lanczos_set_col(NumericVector Q, int j, NumericVector v, int n, double norm = 1.0) {
+    double* col = Q.begin() + j * (R_xlen_t)n;
+    if (norm == 1.0) {
+        std::memcpy(col, v.begin(), n * sizeof(double));
+    } else {
+        const double* values = v.begin();
+        #pragma omp parallel for schedule(static) if (n >= omp_min_work())
+        for (int i = 0; i < n; i++) col[i] = values[i] / norm;
+    }
 }
 
 // [[Rcpp::export]]
 NumericVector lanczos_get_col(NumericVector Q, int j, int n) {
-    NumericVector v(n);
+    NumericVector v(no_init(n));
     std::memcpy(v.begin(), &Q[j * (long long)n], n * sizeof(double));
     return v;
 }
 
 // [[Rcpp::export]]
-NumericVector lanczos_reorth(NumericVector Q, int ncols, NumericVector v, int n) {
+NumericVector lanczos_reorth(NumericVector Q, int ncols, NumericVector v, int n,
+                             double projection = 0.0) {
+    if (projection != 0.0) {
+        const double* previous = Q.begin() + (ncols - 1) * (R_xlen_t)n;
+        double* values = v.begin();
+        #pragma omp parallel for schedule(static) if (n >= omp_min_work())
+        for (int i = 0; i < n; i++) values[i] -= projection * previous[i];
+    }
     // v = v - Q[,0:ncols-1] * (Q[,0:ncols-1]^T * v)
     // Two-pass CGS for numerical stability
     for (int pass = 0; pass < 2; pass++) {
@@ -654,17 +668,39 @@ double lanczos_norm(NumericVector v) {
 
 // [[Rcpp::export]]
 NumericMatrix lanczos_extract(NumericVector Q, NumericMatrix vectors,
-                              int n, int work, int npcs) {
-    // V[n x npcs] = Q[n x work] %*% vectors[work x npcs]
-    NumericMatrix V(n, npcs);
-    #pragma omp parallel for schedule(static) \
-        if ((long long)n * npcs >= omp_min_work())
-    for (int i = 0; i < n; i++) {
-        for (int col = 0; col < npcs; col++) {
-            double sum = 0.0;
-            for (int k = 0; k < work; k++)
-                sum += Q[k * (long long)n + i] * vectors(k, col);
-            V(i, col) = sum;
+                              int n, bool inplace = false,
+                              Nullable<NumericVector> scale = R_NilValue) {
+    int work = vectors.nrow(), npcs = vectors.ncol();
+    NumericMatrix V;
+    if (!inplace) V = no_init_matrix(n, npcs);
+    const NumericVector scales = scale.isNotNull() ? NumericVector(scale) : NumericVector();
+    const double* factors = scales.size() ? scales.begin() : nullptr;
+    const double* coefficients = vectors.begin();
+    const double* q = Q.begin();
+    double* out = inplace ? Q.begin() : V.begin();
+    const int block = 256;
+    #pragma omp parallel if ((long long)n * npcs >= omp_min_work())
+    {
+        // Finish the row block before replacing any of its basis vectors.
+        std::vector<double> tile(block * (size_t)npcs);
+        #pragma omp for schedule(static)
+        for (R_xlen_t start = 0; start < n; start += block) {
+            int count = std::min<R_xlen_t>(block, n - start);
+            for (int col = 0; col < npcs; col++) {
+                double* scores = tile.data() + col * (size_t)block;
+                std::fill_n(scores, count, 0.0);
+                for (int k = 0; k < work; k++) {
+                    const double* basis = q + k * (R_xlen_t)n + start;
+                    double weight = coefficients[k + col * (size_t)work];
+                    for (int i = 0; i < count; i++) scores[i] += basis[i] * weight;
+                }
+                if (factors) {
+                    for (int i = 0; i < count; i++) scores[i] *= factors[col];
+                }
+            }
+            for (int col = 0; col < npcs; col++)
+                std::copy_n(tile.data() + col * (size_t)block, count,
+                            out + col * (R_xlen_t)n + start);
         }
     }
     return V;

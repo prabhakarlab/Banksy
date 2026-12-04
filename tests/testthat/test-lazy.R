@@ -45,6 +45,21 @@ lazy_pca <- function(se, ...) {
 
 pca_name <- sprintf("PCA_M0_lam%s", lambda)
 
+test_that("Lanczos restart updates only the retained basis columns", {
+    set.seed(42L)
+    n <- 519L
+    basis <- matrix(rnorm(n * 11L), n, 11L)
+    rotation <- matrix(rnorm(11L * 5L), 11L, 5L)
+    scale <- seq_len(5L) / 3
+    expected <- basis %*% rotation
+    buffer <- basis * 1
+    Banksy:::lanczos_extract(buffer, rotation, n, inplace = TRUE)
+    expect_equal(buffer[, 1:5], expected, tolerance = 1e-14)
+    expect_identical(buffer[, 6:11], basis[, 6:11])
+    scores <- Banksy:::lanczos_extract(basis, rotation, n, scale = scale)
+    expect_equal(scores, sweep(expected, 2L, scale, `*`), tolerance = 1e-14)
+})
+
 test_that("lazy PCA matches the dense path", {
     ref <- computeBanksy(spe, assay_name = "counts", compute_agf = FALSE,
                          k_geom = k_geom, verbose = FALSE)

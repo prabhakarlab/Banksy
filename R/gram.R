@@ -3,7 +3,8 @@
                            k_geom = 15L, spatial_mode = "kNN_median",
                            chunk_size = 4096L, output_dir = NULL, verbose = TRUE,
                            ..., device = c("cpu", "cuda"), workers = NULL,
-                           parallel_bpcells = FALSE, gpu_scaling = FALSE) {
+                           parallel_bpcells = FALSE, gpu_scaling = FALSE,
+                           spatial_tiles = NULL) {
     if (!is.numeric(lambda) || !length(lambda) || anyNA(lambda) ||
         any(lambda < 0 | lambda > 1) || anyDuplicated(lambda))
         stop("lambda must contain distinct values in [0, 1]")
@@ -20,6 +21,14 @@
 
     if (length(npcs) != 1L || !is.finite(npcs) || npcs < 1 || npcs != floor(npcs))
         stop("npcs must be a positive integer")
+    if (!is.null(spatial_tiles)) {
+        .checkSpatialTiles(spatial_tiles, ncol(data), group, spatial_mode, k_geom)
+        if (split_scale || ...length() != 0L)
+            stop("spatial_tiles requires global scaling and default neighbor arguments")
+        if (!is.null(workers) && !isTRUE(workers == 1L))
+            stop("spatial_tiles processes one tile at a time")
+        workers <- 1L
+    }
     source <- .gram_source(data, coordinates, group)
     .checkLazyNpcs(npcs, source$genes, sum(source$counts))
     if (any(source$counts < 1L))
@@ -36,10 +45,19 @@
     if (parallel_bpcells && !file_input) workers <- NULL
     workers <- .gram_worker_count(workers, length(source$counts), file_input)
     accelerator <- if (device == "cuda") .gram_cuda_symbol() else NULL
+    if (!is.null(spatial_tiles) && !is.null(accelerator))
+        .gram_cuda_tiles(accelerator)
     dirs <- .gram_directories(output_dir)
     on.exit(unlink(dirs$graphs, recursive = TRUE), add = TRUE)
     if (!is.null(dirs$output))
         on.exit(unlink(dirs$output, recursive = TRUE), add = TRUE)
+
+    if (!is.null(spatial_tiles)) {
+        source <- .gram_spatial_source(data, coordinates, spatial_tiles, k_geom, dirs$graphs)
+        source$ram_tiles <- inherits(data, "dgCMatrix")
+        if (device == "cpu" && !is.finite(scale_max))
+            source$density <- .gram_expression_density(data)
+    }
 
     run <- function(count) .gram_run(source = source, lambda = lambda, npcs = npcs,
         split_scale = split_scale, scale_max = scale_max, k_geom = k_geom,
@@ -185,6 +203,7 @@
 }
 
 .gram_weights <- function(source, i, cells, k_geom, spatial_mode, ...) {
+    if (!is.null(source$weights)) return(source$weights(i))
     locs <- as.matrix(source$coordinates(i))
     if (nrow(locs) != cells || any(!is.finite(locs)))
         stop("invalid coordinates in sample ", i)
@@ -212,9 +231,25 @@
     if (is.character(accelerator)) accelerator <- .gram_cuda_symbol()
     clipped <- is.finite(scale_max)
     cuda_scaling <- if (gpu_scaling && clipped && split_scale) .gram_cuda_scaling(accelerator)
+    cuda_moments <- if (gpu_scaling && clipped && !split_scale && is.null(global) &&
+        !is.null(source$weights)) .gram_cuda_scaling(accelerator)
     keep_sample <- length(samples) == 1L
     group_scales <- vector("list", length(samples))
     total <- NULL
+    accumulate_tiles <- !is.null(source$weights) && (!clipped || !is.null(global))
+    cuda_resident <- accumulate_tiles && !is.null(accelerator)
+    if (accumulate_tiles && !cuda_resident)
+        total <- .gram_empty_blocks(source$genes)
+    if (accumulate_tiles && !clipped) x_sum <- numeric(source$genes)
+    if (cuda_resident) {
+        symbols <- .gram_cuda_tiles(accelerator)
+        genes <- source$genes
+        width <- min(chunk_size, max(source$counts))
+        cuda <- timed("covariance", .Call(symbols[[1L]], genes, width,
+            as.numeric(global$x$mu), as.numeric(global$x$sd),
+            as.numeric(global$h$mu), as.numeric(global$h$sd), scale_max))
+        on.exit(.Call(symbols[[4L]], cuda), add = TRUE)
+    }
     for (j in seq_along(samples)) {
         i <- samples[j]
         if (verbose) message("Building Gram matrix, sample ", i, "/", length(graph_files))
@@ -222,14 +257,27 @@
             x <- cache$sample$x
             w <- cache$sample$w
         } else {
-            x <- timed("expression_io", as(source$data(i), "dgCMatrix"))
+            x <- timed("expression_io", .asDgCMatrix(source$data(i)))
             w <- if (is.null(global)) timed("neighbors",
                 .gram_weights(source, i, ncol(x), k_geom, spatial_mode, ...))
             else timed("graph_io", readRDS(graph_files[i]))
             if (keep_sample)
                 cache$sample <- list(x = x, w = w)
-            else if (is.null(global))
+            else if (is.null(global) && is.null(source$weights))
                 timed("graph_io", saveRDS(w, graph_files[i], compress = FALSE))
+        }
+        if (accumulate_tiles) {
+            timed("covariance", if (cuda_resident) {
+                .Call(symbols[[2L]], cuda, x@i, x@p, x@x, w@i, w@p, w@x)
+            } else {
+                banksy_gram_accumulate(x@i, x@p, x@x, w@i, w@p, w@x, source$genes,
+                    chunk_size, as.numeric(global$x$mu), as.numeric(global$x$sd),
+                    as.numeric(global$h$mu), as.numeric(global$h$sd), scale_max, total,
+                    source$density)
+            })
+            if (!clipped) x_sum <- x_sum + .gram_core_sums(x, w)
+            rm(x, w)
+            next
         }
         if (!is.null(global)) {
             blocks <- timed("covariance",
@@ -239,7 +287,8 @@
             group_scales[[j]] <- scaled$scale
             blocks <- scaled$blocks
         } else if (clipped) {
-            sums <- timed("scaling", .gram_moments(x, w))
+            sums <- timed("scaling", if (is.null(cuda_moments)) .gram_moments(x, w)
+                else .gram_gpu_global_moments(x, w, chunk_size, cuda_moments))
             if (split_scale) {
                 group_scales[[j]] <- .gram_scale(sums, ncol(x))
                 blocks <- timed("covariance",
@@ -260,6 +309,19 @@
         rm(x, w, blocks)
     }
 
+    if (accumulate_tiles) {
+        if (!is.null(source$release)) source$release()
+        if (cuda_resident) {
+            if (isTRUE(source$ram_tiles)) gc(verbose = FALSE)
+            total <- .gram_empty_blocks(genes)
+            timed("covariance", .Call(symbols[[3L]], cuda, total))
+        } else {
+            # Use the same cross-product layout for sparse and dense tiles.
+            timed("covariance", banksy_gram_transpose(total$cross))
+        }
+        if (clipped) total$h_sum <- NULL
+        else total$x_sum <- x_sum
+    }
     list(total = total, scales = group_scales, timings = timer$elapsed())
 }
 
@@ -310,6 +372,7 @@
         global <- .gram_scale(if (clipped) total else .gram_block_moments(total), n_cells)
         if (clipped) {
             rm(total)
+            if (!is.null(eigen_accelerator) && isTRUE(source$ram_tiles)) gc(verbose = FALSE)
             parts <- collect(global)
             total <- Reduce(add, lapply(parts, `[[`, "total"))
             stage <- stage + Reduce(`+`, lapply(parts, `[[`, "timings"))
@@ -325,13 +388,15 @@
         .gram_eigen(total, lam, npcs, n_cells, features, eigen_accelerator)))
     names(fits) <- sprintf("PCA_M0_lam%s", lambda)
     rm(total)
+    if (!is.null(eigen_accelerator) && isTRUE(source$ram_tiles))
+        gc(verbose = FALSE, full = FALSE)
     if (is.null(dirs$output) && is.null(cluster)) {
         projector <- .gram_cuda_projector(accelerator, scale_max)
         assemble <- length(samples) > 1L
-        if (assemble)
-            for (j in seq_along(fits))
-                fits[[j]]$embeddings <- matrix(0, n_cells, npcs,
-                    dimnames = list(rep(NA_character_, n_cells), colnames(fits[[j]]$loadings)))
+        if (assemble) {
+            embeddings <- lapply(fits, function(fit) matrix(0, n_cells, npcs))
+            cell_names <- rep(NA_character_, n_cells)
+        }
         unnamed <- FALSE
         for (i in samples) {
             if (verbose) message("Projecting sample ", i, "/", length(samples))
@@ -342,17 +407,24 @@
                 scores <- timed("projection", .gram_project(sample$x, sample$w, scale,
                     fits[[j]]$loadings, lambda[j], chunk_size, scale_max, projector))
                 if (assemble) {
-                    fits[[j]]$embeddings[idx, ] <- scores
-                    if (is.null(rownames(scores))) unnamed <- TRUE
-                    else rownames(fits[[j]]$embeddings)[idx] <- rownames(scores)
+                    embeddings[[j]][idx, ] <- scores
                 } else {
                     fits[[j]]$embeddings <- scores
                 }
             }
+            if (assemble) {
+                if (is.null(rownames(scores))) unnamed <- TRUE
+                else cell_names[idx] <- rownames(scores)
+            }
             rm(sample, scores)
         }
-        if (unnamed)
-            for (j in seq_along(fits)) rownames(fits[[j]]$embeddings) <- NULL
+        if (assemble) {
+            if (unnamed) cell_names <- NULL
+            for (j in seq_along(fits)) {
+                dimnames(embeddings[[j]]) <- list(cell_names, colnames(fits[[j]]$loadings))
+                fits[[j]]$embeddings <- embeddings[[j]]
+            }
+        }
     } else {
         output <- if (is.null(dirs$output)) dirs$graphs else dirs$output
         for (j in seq_along(fits)) {
@@ -375,6 +447,7 @@
         }
     }
 
+    if (!is.null(source$release)) source$release()
     result <- list(fits = fits, cells = n_cells, sample_sizes = source$counts,
                    workers = workers,
                    timings = stage + timer$elapsed())
@@ -393,7 +466,7 @@
         cache$sample <- NULL
         return(sample)
     }
-    list(x = timed("expression_io", as(source$data(i), "dgCMatrix")),
+    list(x = timed("expression_io", .asDgCMatrix(source$data(i))),
          w = timed("graph_io", readRDS(graph_files[i])))
 }
 
@@ -448,6 +521,12 @@
     getNativeSymbolInfo("banksy_gram_cuda", PACKAGE = dyn.load(path))
 }
 
+.gram_cuda_tiles <- function(accelerator) {
+    symbols <- paste0("banksy_gram_cuda_", c("begin", "add", "end", "free"))
+    tryCatch(lapply(symbols, getNativeSymbolInfo, PACKAGE = accelerator$dll),
+        error = function(e) stop("Rebuild the Gram CUDA library to use spatial_tiles", call. = FALSE))
+}
+
 .gram_cuda_projector <- function(accelerator, scale_max) {
     if (is.null(accelerator) || !is.finite(scale_max)) return(NULL)
     if (is.character(accelerator)) accelerator <- .gram_cuda_symbol()
@@ -464,9 +543,25 @@
              error = function(e) NULL)
 }
 
+.gram_gpu_global_moments <- function(x, w, chunk_size, cuda) {
+    genes <- nrow(x)
+    cells <- ncol(w)
+    sums <- list(x_sum = numeric(genes), x_sq = numeric(genes),
+                 h_sum = numeric(genes), h_sq = numeric(genes))
+    sample <- .Call(cuda$scale, x@i, x@p, x@x, w@i, w@p, w@x, genes, chunk_size, sums)
+    .Call(cuda$free, sample)
+    near_constant <- function(total, squares) {
+        centered <- squares - total * (total / cells)
+        any(squares > 0 & centered <= 256 * .Machine$double.eps * squares)
+    }
+    if (near_constant(sums$x_sum, sums$x_sq) || near_constant(sums$h_sum, sums$h_sq))
+        return(.gram_moments(x, w))
+    sums
+}
+
 .gram_gpu_scaled_blocks <- function(x, w, chunk_size, scale_max, cuda, timed) {
     genes <- nrow(x)
-    cells <- ncol(x)
+    cells <- ncol(w)
     sums <- list(x_sum = numeric(genes), x_sq = numeric(genes),
                  h_sum = numeric(genes), h_sq = numeric(genes))
     sample <- timed("scaling", do.call(.Call, list(cuda$scale, x@i, x@p, x@x,
@@ -510,9 +605,14 @@
         out <- .gram_empty_blocks(genes)
         do.call(.Call, c(list(accelerator), args, list(out)))
     }
-    if (is.null(scale)) out$x_sum <- Matrix::rowSums(x)
+    if (is.null(scale)) out$x_sum <- .gram_core_sums(x, w)
     else out$h_sum <- NULL
     out
+}
+
+.gram_core_sums <- function(x, w) {
+    if (ncol(w) == ncol(x)) Matrix::rowSums(x)
+    else banksy_gram_core_sums(x@i, x@x, x@p[ncol(w) + 1L], nrow(x))
 }
 
 .gram_block_moments <- function(blocks) {
@@ -572,7 +672,7 @@
         if (is.null(projector)) {
             scores <- do.call(banksy_gram_project_clipped, args)
         } else {
-            scores <- matrix(0, ncol(x), ncol(loadings))
+            scores <- matrix(0, ncol(w), ncol(loadings))
             do.call(.Call, c(list(projector), args, list(scores)))
         }
     } else {
@@ -582,6 +682,6 @@
         scores <- t(banksy_gram_project(x@i, x@p, x@x, w@i, w@p, w@x,
                                         t(u), t(v), offset))
     }
-    dimnames(scores) <- list(colnames(x), colnames(loadings))
+    dimnames(scores) <- list(colnames(x)[seq_len(ncol(w))], colnames(loadings))
     scores
 }

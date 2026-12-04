@@ -1,6 +1,8 @@
 
 # Version 1.9.6
 
++ Add `spatial_tiles` for lazy PCA on one contiguous tissue. Both solvers
+  preserve neighbors across tile boundaries. Gram also reads expression by tile.
 + Compute explained-variance percentages from the full BANKSY feature variance.
   Lazy PCA reuses the scaling statistics and clipping corrections.
 + Lazy BANKSY PCA uses C++ Lanczos SVD on the CPU by default. With expression

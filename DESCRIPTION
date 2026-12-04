@@ -78,6 +78,7 @@ Collate:
     'gram.R'
     'misc.R'
     'reduction.R'
+    'spatial_tiles.R'
     'zzz.R'
 biocViews:
     Clustering,

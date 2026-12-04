@@ -21,32 +21,36 @@ own_excess_cpp <- function(gcm_i_list, gcm_p_list, gcm_x_list, group_idx_list, s
     .Call(`_Banksy_own_excess_cpp`, gcm_i_list, gcm_p_list, gcm_x_list, group_idx_list, split_scale, mu_mat, sd_mat, mu_vec, sd_vec, valid_, scale_max, n_genes, n_cells)
 }
 
-lanczos_set_col <- function(Q, j, v, n) {
-    invisible(.Call(`_Banksy_lanczos_set_col`, Q, j, v, n))
+lanczos_set_col <- function(Q, j, v, n, norm = 1.0) {
+    invisible(.Call(`_Banksy_lanczos_set_col`, Q, j, v, n, norm))
 }
 
 lanczos_get_col <- function(Q, j, n) {
     .Call(`_Banksy_lanczos_get_col`, Q, j, n)
 }
 
-lanczos_reorth <- function(Q, ncols, v, n) {
-    .Call(`_Banksy_lanczos_reorth`, Q, ncols, v, n)
+lanczos_reorth <- function(Q, ncols, v, n, projection = 0.0) {
+    .Call(`_Banksy_lanczos_reorth`, Q, ncols, v, n, projection)
 }
 
 lanczos_norm <- function(v) {
     .Call(`_Banksy_lanczos_norm`, v)
 }
 
-lanczos_extract <- function(Q, vectors, n, work, npcs) {
-    .Call(`_Banksy_lanczos_extract`, Q, vectors, n, work, npcs)
+lanczos_extract <- function(Q, vectors, n, inplace = FALSE, scale = NULL) {
+    .Call(`_Banksy_lanczos_extract`, Q, vectors, n, inplace, scale)
+}
+
+banksy_gram_core_sums <- function(rows, values, entries, genes) {
+    .Call(`_Banksy_banksy_gram_core_sums`, rows, values, entries, genes)
 }
 
 banksy_gram_moments <- function(xi, xp, xx, wi, wp, wx, genes) {
     .Call(`_Banksy_banksy_gram_moments`, xi, xp, xx, wi, wp, wx, genes)
 }
 
-banksy_gram_accumulate <- function(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap) {
-    .Call(`_Banksy_banksy_gram_accumulate`, xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap)
+banksy_gram_accumulate <- function(xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap, blocks = NULL, density = NULL) {
+    .Call(`_Banksy_banksy_gram_accumulate`, xi, xp, xx, wi, wp, wx, genes, chunk_size, x_mu, x_sd, h_mu, h_sd, cap, blocks, density)
 }
 
 banksy_gram_standardize <- function(block, a_mu, a_sd, b_mu, b_sd, cells, symmetric) {
@@ -71,5 +75,37 @@ banksy_gram_eigen <- function(gram, npcs) {
 
 banksy_gram_median_weights <- function(neighbors, distances, threaded = TRUE) {
     .Call(`_Banksy_banksy_gram_median_weights`, neighbors, distances, threaded)
+}
+
+banksy_gram_transpose <- function(block) {
+    invisible(.Call(`_Banksy_banksy_gram_transpose`, block))
+}
+
+banksy_tile_plan <- function(coords, tiles) {
+    .Call(`_Banksy_banksy_tile_plan`, coords, tiles)
+}
+
+banksy_tile_box <- function(coords, cores, lower, upper, lo, hi) {
+    .Call(`_Banksy_banksy_tile_box`, coords, cores, lower, upper, lo, hi)
+}
+
+banksy_tile_accept <- function(neighbors, self, query, keep, margin, tolerance, ids, distances, ties, global = FALSE, direct = FALSE) {
+    .Call(`_Banksy_banksy_tile_accept`, neighbors, self, query, keep, margin, tolerance, ids, distances, ties, global, direct)
+}
+
+banksy_tile_remap <- function(neighbors, core) {
+    .Call(`_Banksy_banksy_tile_remap`, neighbors, core)
+}
+
+banksy_tile_knn <- function(coords, candidates, query, k) {
+    .Call(`_Banksy_banksy_tile_knn`, coords, candidates, query, k)
+}
+
+banksy_tile_scatter_weights <- function(rows, weights, tile, core, k) {
+    invisible(.Call(`_Banksy_banksy_tile_scatter_weights`, rows, weights, tile, core, k))
+}
+
+banksy_tile_subset <- function(i, p, x, cells, buffer = NULL) {
+    .Call(`_Banksy_banksy_tile_subset`, i, p, x, cells, buffer)
 }
 

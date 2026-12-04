@@ -28,7 +28,8 @@ runBanksyPCA(
   output_dir = NULL,
   workers = NULL,
   device = c("cpu", "cuda"),
-  scale_max = Inf
+  scale_max = Inf,
+  spatial_tiles = NULL
 )
 }
 \arguments{
@@ -126,6 +127,14 @@ statistics. Samples with near-constant features use CPU statistics.}
 
 \item{scale_max}{Upper cap for z-scores in lazy PCA. The default is \code{Inf}.
 Use \code{10} to match SeuratWrappers.}
+
+\item{spatial_tiles}{Optional number of spatial tiles for one ungrouped
+dataset. Requires lazy M=0 PCA, one \code{k_geom} value, and
+\code{spatial_mode = "kNN_median"}. Both backends preserve neighbors across
+tile boundaries and scale over all cells. The \code{"cpp"} backend tiles
+the neighbor search and assembles one sparse graph for Lanczos.
+The \code{"gram"} backend also processes expression one tile at a time.
+CUDA Gram requires a build of the CUDA library with tile support.}
 }
 \value{
 A SpatialExperiment / SingleCellExperiment / SummarizedExperiment

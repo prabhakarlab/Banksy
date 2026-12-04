@@ -11,10 +11,13 @@
 # loads on a login node and then fails on a compute node with
 # "libcusparse.so.12 => not found".
 set -euo pipefail
+cd "$(dirname "$0")"
 module load gcc/13.4.0 cuda/12.9.1
 CUDA_HOME="${CUDA_HOME:-$(dirname $(dirname $(which nvcc)))}"
+r_include="${1:-$(Rscript --vanilla -e 'cat(R.home("include"))')}"
 
-nvcc -O2 -arch=sm_90 -shared -Xcompiler -fPIC -o libbanksyspmm.so spmm_cusparse.cu \
+nvcc -O2 -arch=sm_90 -shared -Xcompiler -fPIC -I"$r_include" \
+    -o libbanksyspmm.so spmm_cusparse.cu \
     -lcusparse -lcudart -Xlinker "-rpath,${CUDA_HOME}/lib64"
 
 echo "built:"

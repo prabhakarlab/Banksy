@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <vector>
 
+#define R_NO_REMAP
+#include <Rinternals.h>
+
 namespace {
 
 struct Group {
@@ -60,8 +63,10 @@ template <class T>
 T* dev(const T* host, size_t n) {
     T* p = nullptr;
     if (!cu(cudaMalloc((void**)&p, n * sizeof(T)), "malloc")) return nullptr;
-    if (!cu(cudaMemcpy(p, host, n * sizeof(T), cudaMemcpyHostToDevice), "H2D"))
+    if (!cu(cudaMemcpy(p, host, n * sizeof(T), cudaMemcpyHostToDevice), "H2D")) {
+        cudaFree(p);
         return nullptr;
+    }
     return p;
 }
 
@@ -179,6 +184,45 @@ bool spmm(cusparseOperation_t op, cusparseSpMatDescr_t A,
     return st == CUSPARSE_STATUS_SUCCESS;
 }
 
+bool upload_group(Group& g, int cells, const int* cid,
+                  const int* xi, const int* xp, const double* xv,
+                  const int* wi, const int* wp, const double* wv) {
+    int nnz_x = xp[cells], nnz_w = wp[cells];
+    g.n_g = cells;
+    g.xi = dev(xi, nnz_x); g.xv = dev(xv, nnz_x);
+    g.xp = dev(xp, cells + 1);
+    g.wi = dev(wi, nnz_w); g.wv = dev(wv, nnz_w);
+    g.wp = dev(wp, cells + 1);
+    g.cid = dev(cid, cells);
+    if (!g.xi || !g.xv || !g.xp || !g.wi || !g.wv || !g.wp || !g.cid) return false;
+    return cusparseCreateCsr(&g.Xt, cells, g_ng, nnz_x, g.xp, g.xi, g.xv,
+                             CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                             CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F) == CUSPARSE_STATUS_SUCCESS &&
+           cusparseCreateCsr(&g.Wt, cells, cells, nnz_w, g.wp, g.wi, g.wv,
+                             CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                             CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F) == CUSPARSE_STATUS_SUCCESS;
+}
+
+template <class Upload>
+int init_groups(int groups, int genes, int cells, int max_k, Upload upload) {
+    if (cudaSetDevice(0) != cudaSuccess) return 99;
+    if (cusparseCreate(&g_h) != CUSPARSE_STATUS_SUCCESS) return 1;
+    g_ng = genes; g_ncells = cells; g_k = max_k;
+    g_grp.resize(groups);
+    size_t maxng = 0;
+    for (int i = 0; i < groups; ++i) {
+        if (!upload(i, g_grp[i])) return 2;
+        if (static_cast<size_t>(g_grp[i].n_g) > maxng) maxng = g_grp[i].n_g;
+    }
+    if (!cu(cudaMalloc((void**)&g_x, (size_t)g_ncells * g_k * sizeof(double)), "x")) return 3;
+    if (!cu(cudaMalloc((void**)&g_xg, maxng * g_k * sizeof(double)), "xg")) return 4;
+    if (!cu(cudaMalloc((void**)&g_wx, maxng * g_k * sizeof(double)), "wx")) return 5;
+    if (!cu(cudaMalloc((void**)&g_own, (size_t)g_ng * g_k * sizeof(double)), "own")) return 6;
+    if (!cu(cudaMalloc((void**)&g_h0, (size_t)g_ng * g_k * sizeof(double)), "h0")) return 7;
+    if (!cu(cudaMalloc((void**)&g_out, (size_t)g_ncells * g_k * sizeof(double)), "out")) return 8;
+    return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -204,45 +248,28 @@ int banksy_sp_init(const int* n_groups, const int* ng, const int* n_cells,
                    const int* wi, const int* wp, const double* wv,
                    const int* cid, const int* n_g_vec,
                    const int* nnz_x, const int* nnz_w) {
-    // .C() cannot pass an array of pointers, so every group's slots arrive
-    // concatenated and the offsets are rebuilt here by cumulative sum.
-    // Single device by design. A job may request several GPUs on this
-    // cluster purely to reach a memory or CPU allocation (gpu-h200 caps
-    // ~257 GB and 8 CPUs per GPU), but the work itself is always on one
-    // card -- pinned here so that stays true if more are visible.
-    if (cudaSetDevice(0) != cudaSuccess) return 99;
-    if (cusparseCreate(&g_h) != CUSPARSE_STATUS_SUCCESS) return 1;
-    g_ng = *ng; g_ncells = *n_cells; g_k = *max_k;
-    const int G_N = *n_groups;
-    g_grp.resize(G_N);
     size_t ox = 0, op = 0, ow = 0, owp = 0, oc = 0;
-    for (int i = 0; i < G_N; ++i) {
-        Group& G = g_grp[i];
-        G.n_g = n_g_vec[i];
-        G.xi = dev(xi + ox, nnz_x[i]);  G.xv = dev(xv + ox, nnz_x[i]);
-        G.xp = dev(xp + op, G.n_g + 1);
-        G.wi = dev(wi + ow, nnz_w[i]);  G.wv = dev(wv + ow, nnz_w[i]);
-        G.wp = dev(wp + owp, G.n_g + 1);
-        G.cid = dev(cid + oc, G.n_g);
-        if (!G.xv || !G.wv || !G.cid) return 2;
-        cusparseCreateCsr(&G.Xt, G.n_g, g_ng, nnz_x[i], G.xp, G.xi, G.xv,
-                          CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                          CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-        cusparseCreateCsr(&G.Wt, G.n_g, G.n_g, nnz_w[i], G.wp, G.wi, G.wv,
-                          CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                          CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-        ox += nnz_x[i]; op += G.n_g + 1;
-        ow += nnz_w[i]; owp += G.n_g + 1; oc += G.n_g;
-    }
-    size_t maxng = 0;
-    for (auto& G : g_grp) if ((size_t)G.n_g > maxng) maxng = G.n_g;
-    if (!cu(cudaMalloc((void**)&g_x,  (size_t)g_ncells * g_k * sizeof(double)), "x")) return 3;
-    if (!cu(cudaMalloc((void**)&g_xg, maxng * g_k * sizeof(double)), "xg")) return 4;
-    if (!cu(cudaMalloc((void**)&g_wx, maxng * g_k * sizeof(double)), "wx")) return 5;
-    if (!cu(cudaMalloc((void**)&g_own, (size_t)g_ng * g_k * sizeof(double)), "own")) return 6;
-    if (!cu(cudaMalloc((void**)&g_h0,  (size_t)g_ng * g_k * sizeof(double)), "h0")) return 7;
-    if (!cu(cudaMalloc((void**)&g_out, (size_t)g_ncells * g_k * sizeof(double)), "out")) return 8;
-    return 0;
+    return init_groups(*n_groups, *ng, *n_cells, *max_k, [&](int i, Group& g) {
+        int cells = n_g_vec[i];
+        bool ok = upload_group(g, cells, cid + oc, xi + ox, xp + op, xv + ox,
+                               wi + ow, wp + owp, wv + ow);
+        ox += nnz_x[i]; op += cells + 1;
+        ow += nnz_w[i]; owp += cells + 1; oc += cells;
+        return ok;
+    });
+}
+
+SEXP banksy_sp_init_slots(SEXP genes, SEXP cells, SEXP max_k, SEXP x, SEXP w, SEXP groups) {
+    SEXP xi = VECTOR_ELT(x, 0), xp = VECTOR_ELT(x, 1), xv = VECTOR_ELT(x, 2);
+    SEXP wi = VECTOR_ELT(w, 0), wp = VECTOR_ELT(w, 1), wv = VECTOR_ELT(w, 2);
+    int status = init_groups(Rf_length(groups), Rf_asInteger(genes), Rf_asInteger(cells),
+                             Rf_asInteger(max_k), [&](int i, Group& g) {
+        SEXP ids = VECTOR_ELT(groups, i);
+        return upload_group(g, Rf_length(ids), INTEGER(ids),
+            INTEGER(VECTOR_ELT(xi, i)), INTEGER(VECTOR_ELT(xp, i)), REAL(VECTOR_ELT(xv, i)),
+            INTEGER(VECTOR_ELT(wi, i)), INTEGER(VECTOR_ELT(wp, i)), REAL(VECTOR_ELT(wv, i)));
+    });
+    return Rf_ScalarInteger(status);
 }
 
 // own/h0 (unscaled, lam = 1) for x [n_cells x k]; out is [2*ng x k].
